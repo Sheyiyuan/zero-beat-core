@@ -17,6 +17,37 @@ func openTestStore(t *testing.T) *Store {
 	return st
 }
 
+func TestPlaylistSongsPageDoesNotReturnTheWholeList(t *testing.T) {
+	st := openTestStore(t)
+	if _, err := st.EnsurePlaylist(Playlist{ID: "page", Title: "分页", Kind: "local"}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 5; i++ {
+		song, err := st.UpsertSong(Song{Source: "bilibili", BVID: "BV" + string(rune('a'+i)), Page: 1, Title: string(rune('A' + i))})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.AddSongToPlaylist("page", song); err != nil {
+			t.Fatal(err)
+		}
+	}
+	total, err := st.CountPlaylistSongs("page")
+	if err != nil || total != 5 {
+		t.Fatalf("count %d %v", total, err)
+	}
+	page, err := st.PlaylistSongsPage("page", 2, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page) != 2 || page[0].Title != "C" || page[1].Title != "D" {
+		t.Fatalf("page %+v", page)
+	}
+	all, err := st.PlaylistSongs("page")
+	if err != nil || len(all) != 5 || all[2].ID != page[0].ID {
+		t.Fatalf("full list drifted: %+v", all)
+	}
+}
+
 func TestUpsertSongIsIdempotent(t *testing.T) {
 	st := openTestStore(t)
 

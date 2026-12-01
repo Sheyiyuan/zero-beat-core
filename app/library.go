@@ -126,15 +126,15 @@ func (s *Service) RemoteFolders(ctx context.Context, id source.ID) ([]source.Pla
 	return out, nil
 }
 
-// PlaylistSongs 读取一个歌单的曲目；远端歌单按需刷新并写回本地缓存。
-func (s *Service) PlaylistSongs(ctx context.Context, p store.Playlist, force bool) (items []store.Song, warn, err error) {
+// PreparePlaylist 按需刷新远端歌单或重扫文件夹，不把曲目读进内存。
+// 返回的 error 是不阻断后续读取的警告；存储不可用时同样通过 error 表示，且不会写出歌单。
+func (s *Service) PreparePlaylist(ctx context.Context, p store.Playlist, force bool) (store.Playlist, error) {
 	if s.store == nil {
-		return nil, nil, fmt.Errorf("没有可用的存储")
+		return p, fmt.Errorf("没有可用的存储")
 	}
+	var warn error
 	if p.Kind == "mixin" {
-		warn = s.refreshMixinRefs(ctx, p)
-		items, err = s.store.PlaylistSongs(p.ID)
-		return items, warn, err
+		return p, s.refreshMixinRefs(ctx, p)
 	}
 	if p.Kind == store.PlaylistKindFolder {
 		// 文件夹歌单的内容随磁盘变化；打开时若距上次扫描超过 60 秒才重扫，
@@ -151,8 +151,7 @@ func (s *Service) PlaylistSongs(ctx context.Context, p store.Playlist, force boo
 				}
 			}
 		}
-		items, err = s.store.PlaylistSongs(p.ID)
-		return items, warn, err
+		return p, warn
 	}
 
 	isDaily := IsDailyPlaylist(p)
@@ -196,6 +195,15 @@ func (s *Service) PlaylistSongs(ctx context.Context, p store.Playlist, force boo
 			}
 		}
 	}
+	return p, warn
+}
+
+// PlaylistSongs 读取一个歌单的曲目；远端歌单按需刷新并写回本地缓存。
+func (s *Service) PlaylistSongs(ctx context.Context, p store.Playlist, force bool) (items []store.Song, warn, err error) {
+	if s.store == nil {
+		return nil, nil, fmt.Errorf("没有可用的存储")
+	}
+	p, warn = s.PreparePlaylist(ctx, p, force)
 	items, err = s.store.PlaylistSongs(p.ID)
 	return items, warn, err
 }

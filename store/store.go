@@ -1052,16 +1052,54 @@ func (s *Store) playlistSongsFor(p Playlist) ([]Song, error) {
 	return s.rawPlaylistSongs(p.ID)
 }
 
-func (s *Store) rawPlaylistSongs(playlistID string) ([]Song, error) {
-	rows, err := s.db.Query(`
+const playlistSongQuery = `
 SELECT s.id, s.source, s.remote_id, s.bvid, s.page, s.cid, s.title, s.artist, s.album, s.duration, s.cover, s.added_at
 FROM playlist_items i JOIN songs s ON s.id = i.song_id
-WHERE i.playlist_id = ? ORDER BY i.position`, playlistID)
+WHERE i.playlist_id = ? ORDER BY i.position`
+
+func (s *Store) rawPlaylistSongs(playlistID string) ([]Song, error) {
+	rows, err := s.db.Query(playlistSongQuery, playlistID)
 	if err != nil {
 		return nil, fmt.Errorf("store: 读歌单歌曲: %w", err)
 	}
 	defer rows.Close()
 	var out []Song
+	for rows.Next() {
+		song, err := scanSong(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, song)
+	}
+	return out, rows.Err()
+}
+
+// CountPlaylistSongs 返回歌单自身条目数，不展开混合歌单。
+func (s *Store) CountPlaylistSongs(playlistID string) (int, error) {
+	var n int
+	err := s.db.QueryRow(`
+SELECT COUNT(*) FROM playlist_items i JOIN songs s ON s.id = i.song_id
+WHERE i.playlist_id = ?`, playlistID).Scan(&n)
+	if err != nil {
+		return 0, fmt.Errorf("store: 统计歌单曲目: %w", err)
+	}
+	return n, nil
+}
+
+// PlaylistSongsPage 按歌单顺序返回一页曲目。limit <= 0 时返回空列表。
+func (s *Store) PlaylistSongsPage(playlistID string, offset, limit int) ([]Song, error) {
+	if limit <= 0 {
+		return []Song{}, nil
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	rows, err := s.db.Query(playlistSongQuery+` LIMIT ? OFFSET ?`, playlistID, limit, offset)
+	if err != nil {
+		return nil, fmt.Errorf("store: 读歌单歌曲: %w", err)
+	}
+	defer rows.Close()
+	out := []Song{}
 	for rows.Next() {
 		song, err := scanSong(rows)
 		if err != nil {

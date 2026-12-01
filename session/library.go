@@ -23,7 +23,8 @@ func (s *Session) Playlists(ctx context.Context) ([]store.Playlist, string, erro
 	return got, warn, err
 }
 
-// Songs 在内存中分页返回歌单曲目。limit <= 0 时按 50，最大 200。
+// Songs 分页返回歌单曲目。limit <= 0 时按 50，最大 200。
+// 普通歌单在刷新后用 SQL 取一页。混合歌单要展开引用，仍然整表物化后再切片。
 func (s *Session) Songs(ctx context.Context, playlistID string, offset, limit int) (SongPage, error) {
 	if limit <= 0 {
 		limit = 50
@@ -47,25 +48,43 @@ func (s *Session) Songs(ctx context.Context, playlistID string, offset, limit in
 		}
 		return SongPage{}, err
 	}
-	items, _, err := s.svc.PlaylistSongs(ctx, playlist, false)
+	prepared, _ := s.svc.PreparePlaylist(ctx, playlist, false)
+	if prepared.Kind == "mixin" {
+		items, err := s.store.PlaylistSongs(prepared.ID)
+		if err != nil {
+			return SongPage{}, err
+		}
+		return songPage(items, offset, limit), nil
+	}
+	total, err := s.store.CountPlaylistSongs(prepared.ID)
 	if err != nil {
 		return SongPage{}, err
 	}
-	total := len(items)
-	start := offset
-	if start > total {
-		start = total
+	if offset > total {
+		offset = total
 	}
-	end := start + limit
+	songs, err := s.store.PlaylistSongsPage(prepared.ID, offset, limit)
+	if err != nil {
+		return SongPage{}, err
+	}
+	return SongPage{Songs: songs, Total: total, Offset: offset, Limit: limit}, nil
+}
+
+func songPage(items []store.Song, offset, limit int) SongPage {
+	total := len(items)
+	if offset > total {
+		offset = total
+	}
+	end := offset + limit
 	if end > total {
 		end = total
 	}
 	return SongPage{
-		Songs:  append([]store.Song(nil), items[start:end]...),
+		Songs:  append([]store.Song(nil), items[offset:end]...),
 		Total:  total,
-		Offset: start,
+		Offset: offset,
 		Limit:  limit,
-	}, nil
+	}
 }
 
 // Search 合并音源搜索。部分失败写入 Warning，全部失败才返回错误。

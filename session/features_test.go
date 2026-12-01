@@ -36,6 +36,33 @@ func TestBatchPlaylistIncludesBeyondVisiblePage(t *testing.T) {
 	}
 }
 
+func TestSongsReadsOnePageFromSQL(t *testing.T) {
+	s := openTestSession(t, newFakeEngine(), newFakeSource())
+	f := s.Features()
+	ctx := context.Background()
+	p, err := f.CreatePlaylist(ctx, PlaylistEdit{Title: "分页歌单"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	songs := make([]store.Song, 0, 251)
+	for i := 0; i < 251; i++ {
+		songs = append(songs, testSong(fmt.Sprint(i), fmt.Sprint(i)))
+	}
+	if _, err := f.Batch(ctx, "add", p.ID, Selection{Songs: songs}); err != nil {
+		t.Fatal(err)
+	}
+	page, err := s.Songs(ctx, p.ID, 200, 200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if page.Total != 251 || page.Offset != 200 || len(page.Songs) != 51 {
+		t.Fatalf("page total=%d offset=%d len=%d", page.Total, page.Offset, len(page.Songs))
+	}
+	if page.Songs[0].Title != "200" || page.Songs[len(page.Songs)-1].Title != "250" {
+		t.Fatalf("bounds %q .. %q", page.Songs[0].Title, page.Songs[len(page.Songs)-1].Title)
+	}
+}
+
 func TestPlayAllShufflesFirstSong(t *testing.T) {
 	s := openTestSession(t, newFakeEngine(), newFakeSource())
 	f := s.Features()
