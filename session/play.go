@@ -92,6 +92,9 @@ func (s *Session) Pause(ctx context.Context) error {
 		s.setPlaybackState(media.StatePaused)
 		s.playWhenReady = false
 		s.intent.PlayWhenReady = false
+		if s.noticeLevel != "error" {
+			s.clearNotice()
+		}
 		s.ctrl.Persist()
 		s.publish()
 		return nil
@@ -472,6 +475,9 @@ func (s *Session) startPlay(song store.Song, at time.Duration, retry int, intent
 func (s *Session) begin(song store.Song, at time.Duration, retry int) (int, store.Song) {
 	s.cancelResolve()
 	s.readyArmed = false
+	if retry == 0 {
+		s.clearNotice()
+	}
 	s.invalidatePlayback(true)
 	req, song := s.ctrl.BeginPlay(song, at, retry)
 	s.publish()
@@ -643,10 +649,7 @@ func (s *Session) noteEngineState(st media.State) {
 	}
 	if s.reachedReady(st) {
 		s.readyArmed = false
-		if s.notice == slowNoticeText {
-			s.notice = ""
-			s.noticeLevel = ""
-		}
+		s.clearNotice()
 	}
 	s.publish()
 }
@@ -708,6 +711,7 @@ func (s *Session) Stop(ctx context.Context) error {
 		s.playWhenReady = false
 		s.cancelResolve()
 		s.readyArmed = false
+		s.clearNotice()
 		s.invalidatePlayback(true)
 		s.ctrl.Stop()
 		s.publish()

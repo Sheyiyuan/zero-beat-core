@@ -474,6 +474,81 @@ func TestReadyTimeoutUsesInjectedClock(t *testing.T) {
 	}
 }
 
+func TestTransientNoticesClearOnReadyStopAndFreshPlay(t *testing.T) {
+	src := newFakeSource()
+	eng := newFakeEngine()
+	base := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	s := openTestSession(t, eng, src, func(opt *OpenOptions) {
+		opt.Now = func() time.Time { return base }
+		opt.SlowNotice = 5 * time.Second
+		opt.ReadyTimeout = 20 * time.Second
+	})
+
+	songA := testSong("a", "A")
+	songB := testSong("b", "B")
+	if _, err := s.Play(context.Background(), PlayInput{Song: &songA, QueueIndex: -1}); err != nil {
+		t.Fatal(err)
+	}
+	load1 := waitLoad(t, eng, 1)
+
+	// 1. 缓冲期间挂出的提示（例如「正在缓冲，请稍候」）在进入 Playing 后必须清除。
+	if err := s.call(context.Background(), func() error {
+		s.setNotice("正在缓冲，请稍候", "info")
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Snapshot().Notice; got != "正在缓冲，请稍候" {
+		t.Fatalf("应已设置缓冲提示，实际=%q", got)
+	}
+	eng.emit(EngineEvent{PlaybackID: load1.id, Seq: 1, Type: media.EventStateChanged, State: media.StatePlaying})
+	waitFor(t, time.Second, func() bool {
+		snap := s.Snapshot()
+		return snap.Player.PlaybackState == media.StatePlaying && snap.Notice == ""
+	})
+
+	// 2. 播放失败触发自动重试会挂出「正在重试…」，重试起播成功后必须清除。
+	eng.emit(EngineEvent{PlaybackID: load1.id, Seq: 2, Type: media.EventFailed, State: media.StateFailed, Err: errors.New("临时中断")})
+	load2 := waitLoad(t, eng, 2)
+	if got := s.Snapshot().Notice; got != "正在重试…" {
+		t.Fatalf("重试中应保留提示，实际=%q", got)
+	}
+	eng.emit(EngineEvent{PlaybackID: load2.id, Seq: 1, Type: media.EventStateChanged, State: media.StatePlaying})
+	waitFor(t, time.Second, func() bool {
+		snap := s.Snapshot()
+		return snap.Player.PlaybackState == media.StatePlaying && snap.Notice == ""
+	})
+
+	// 3. 慢起播触发「网络较慢」后直接切歌（retry == 0）应清除旧提示。
+	if _, err := s.Play(context.Background(), PlayInput{Song: &songB, QueueIndex: -1}); err != nil {
+		t.Fatal(err)
+	}
+	_ = waitLoad(t, eng, 3)
+	s.advance(5 * time.Second)
+	waitFor(t, time.Second, func() bool {
+		return s.Snapshot().Notice == slowNoticeText
+	})
+	if _, err := s.Play(context.Background(), PlayInput{Song: &songA, QueueIndex: -1}); err != nil {
+		t.Fatal(err)
+	}
+	_ = waitLoad(t, eng, 4)
+	if got := s.Snapshot().Notice; got != "" {
+		t.Fatalf("切到新歌后应清除旧提示，实际=%q", got)
+	}
+
+	// 4. Stop 也应清除残留提示。
+	s.advance(5 * time.Second)
+	waitFor(t, time.Second, func() bool {
+		return s.Snapshot().Notice == slowNoticeText
+	})
+	if err := s.Stop(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Snapshot().Notice; got != "" {
+		t.Fatalf("Stop 后应清除提示，实际=%q", got)
+	}
+}
+
 func TestOpenLinkSearchAndAndroidDir(t *testing.T) {
 	_, err := Open(context.Background(), OpenOptions{Platform: "android", Sources: source.NewRegistry()})
 	if err == nil {

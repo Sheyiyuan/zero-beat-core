@@ -594,6 +594,11 @@ func (s *Session) setNotice(text, level string) {
 	s.publish()
 }
 
+func (s *Session) clearNotice() {
+	s.notice = ""
+	s.noticeLevel = ""
+}
+
 func (s *Session) publish() {
 	if s == nil || s.ctrl == nil {
 		return
