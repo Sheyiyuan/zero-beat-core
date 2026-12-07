@@ -1112,14 +1112,7 @@ func (c *Client) PlaylistTracks(ctx context.Context, remoteID string) ([]source.
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	// v3 歌单详情的 tracks 有服务端缓存，刚加入的歌要等缓存过期才出现。
-	// timestamp 用来绕过这份缓存；trackIds 比 tracks 更新，缺的曲目再补 song/detail。
-	code, body, _ := neautil.CreateRequest("POST", "https://music.163.com/api/v3/playlist/detail", map[string]string{
-		"id":        strconv.FormatInt(id, 10),
-		"n":         "100000",
-		"s":         "8",
-		"timestamp": strconv.FormatInt(time.Now().UnixMilli(), 10),
-	}, &neautil.Options{Crypto: "linuxapi"})
+	code, body := requestPlaylistDetail(strconv.FormatInt(id, 10))
 	if code != 200 {
 		return nil, apiError(int(code), "歌单不可用", "playlist/detail")
 	}
@@ -1151,6 +1144,17 @@ func (c *Client) PlaylistTracks(ctx context.Context, remoteID string) ([]source.
 		}
 	}
 	return out, nil
+}
+
+func requestPlaylistDetail(id string) (float64, []byte) {
+	// 歌单详情可能受服务端缓存影响，保留 timestamp 以获取刚加入的歌曲。
+	code, body, _ := neautil.CreateRequest("POST", musicHost+"/api/v6/playlist/detail", map[string]string{
+		"id":        id,
+		"n":         "100000",
+		"s":         "8",
+		"timestamp": strconv.FormatInt(time.Now().UnixMilli(), 10),
+	}, &neautil.Options{Crypto: "weapi"})
+	return code, body
 }
 
 func (c *Client) songDetails(ctx context.Context, ids []string) ([]source.Track, error) {
@@ -1319,7 +1323,7 @@ func parsePlaylistDetail(body []byte) (parsedPlaylist, error) {
 	}
 	raw := data.Result.Tracks
 	if len(raw) == 0 {
-		raw = data.Playlist.Tracks // v3 /playlist/detail 把 tracks 放在 playlist 下
+		raw = data.Playlist.Tracks
 	}
 	tracks := make([]source.Track, 0, len(raw))
 	seen := make(map[string]bool, len(raw))

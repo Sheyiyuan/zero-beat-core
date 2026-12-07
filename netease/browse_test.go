@@ -153,6 +153,47 @@ func TestBrowseProfilesAndCollections(t *testing.T) {
 		t.Fatalf("empty programs: %+v %v", p, err)
 	}
 }
+
+func TestPlaylistDetailsUseWeapiV6(t *testing.T) {
+	c := New()
+	var playlistRequests, songRequests int
+	mockBrowseHTTP(t, func(r *http.Request) string {
+		if r.Method != http.MethodPost {
+			t.Fatalf("unexpected method %s for %s", r.Method, r.URL.Path)
+		}
+		switch r.URL.Path {
+		case "/weapi/v6/playlist/detail":
+			playlistRequests++
+			return `{"code":200,"playlist":{"name":"公开歌单","tracks":[{"id":2,"name":"第二首"}],"trackIds":[{"id":1},{"id":2}]}}`
+		case "/weapi/v3/song/detail":
+			songRequests++
+			if songRequests == 1 {
+				return `{"code":200,"songs":[{"id":1,"name":"第一首"}]}`
+			}
+			return `{"code":200,"songs":[{"id":1,"name":"第一首"},{"id":2,"name":"第二首"}]}`
+		default:
+			t.Fatalf("unexpected path %s", r.URL.Path)
+			return ""
+		}
+	})
+	ctx := context.Background()
+	ref, err := source.ParseBrowseTarget("https://music.163.com/#/playlist?id=9")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tracks, err := c.PlaylistTracks(ctx, ref.ID)
+	if err != nil || len(tracks) != 2 || tracks[0].ExternalID != "1" || tracks[1].ExternalID != "2" {
+		t.Fatalf("load playlist in track ID order: %+v %v", tracks, err)
+	}
+	page, err := c.Browse(ctx, ref, 1)
+	if err != nil || page.Title != "公开歌单" || len(page.Entries) != 2 {
+		t.Fatalf("browse playlist: %+v %v", page, err)
+	}
+	if playlistRequests != 2 || songRequests != 2 {
+		t.Fatalf("unexpected request counts: playlist=%d songs=%d", playlistRequests, songRequests)
+	}
+}
+
 func TestBrowseCancellationAndProtocolErrors(t *testing.T) {
 	c := New()
 	ctx, cancel := context.WithCancel(context.Background())

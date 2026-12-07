@@ -253,8 +253,9 @@ func (c *Client) Browse(ctx context.Context, ref source.BrowseRef, page int) (so
 		}
 		out.HasMore = d.More || d.Count > page*browseLimit
 	case source.BrowsePlaylist:
-		svc := &neaservice.PlaylistDetailService{Id: ref.ID}
-		if err := callBrowse(ctx, "playlist/detail", svc.PlaylistDetail, &d); err != nil {
+		if err := callBrowse(ctx, "playlist/detail", func() (float64, []byte) {
+			return requestPlaylistDetail(ref.ID)
+		}, &d); err != nil {
 			return out, err
 		}
 		p := d.Playlist
