@@ -458,14 +458,14 @@ func TestReadyTimeoutUsesInjectedClock(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitLoad(t, eng, 1)
-	s.advance(5 * time.Second)
+	advanceTestClock(t, s, 5*time.Second)
 	waitFor(t, time.Second, func() bool {
 		return s.Snapshot().Notice == slowNoticeText
 	})
 	if s.Snapshot().Player.PlaybackState == media.StateFailed {
 		t.Fatal("慢提示不应判失败")
 	}
-	s.advance(15 * time.Second)
+	advanceTestClock(t, s, 15*time.Second)
 	waitFor(t, time.Second, func() bool {
 		return len(src.snapshotCalls()) >= 2 || s.Snapshot().Player.PlaybackState == media.StateFailed
 	})
@@ -524,7 +524,7 @@ func TestTransientNoticesClearOnReadyStopAndFreshPlay(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = waitLoad(t, eng, 3)
-	s.advance(5 * time.Second)
+	advanceTestClock(t, s, 5*time.Second)
 	waitFor(t, time.Second, func() bool {
 		return s.Snapshot().Notice == slowNoticeText
 	})
@@ -537,7 +537,7 @@ func TestTransientNoticesClearOnReadyStopAndFreshPlay(t *testing.T) {
 	}
 
 	// 4. Stop 也应清除残留提示。
-	s.advance(5 * time.Second)
+	advanceTestClock(t, s, 5*time.Second)
 	waitFor(t, time.Second, func() bool {
 		return s.Snapshot().Notice == slowNoticeText
 	})
@@ -857,6 +857,17 @@ func waitState(t *testing.T, s *Session, want media.State) {
 	waitFor(t, 2*time.Second, func() bool {
 		return s.Snapshot().Player.PlaybackState == want
 	})
+}
+
+func advanceTestClock(t *testing.T, s *Session, d time.Duration) {
+	t.Helper()
+	// Load becomes visible to the test before the session arms its deadline.
+	if err := s.call(context.Background(), func() error {
+		s.advance(d)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func waitFor(t *testing.T, d time.Duration, cond func() bool) {
