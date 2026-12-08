@@ -64,7 +64,7 @@ func TestProgramIdentityPlaybackCommentsAndStore(t *testing.T) {
 			if p := linuxParams(t, r); p["ids"] != "[999]" {
 				t.Fatalf("program ID used as audio ID: %v", p)
 			}
-			return `{"code":200,"data":[{"id":999,"url":"https://audio.example/a.mp3","type":"mp3","br":128000,"code":200}]}`
+			return `{"code":200,"data":[{"id":77,"url":"https://audio.example/wrong.mp3"},{"id":999,"url":"https://audio.example/a.mp3","type":"mp3","br":128000,"code":200}]}`
 		case "/weapi/v1/resource/comments/A_DJ_1_77":
 			return `{"code":200,"more":false,"comments":[{"commentId":1,"content":"节目评论","user":{"userId":12,"nickname":"主播"}}]}`
 		default:
@@ -74,7 +74,7 @@ func TestProgramIdentityPlaybackCommentsAndStore(t *testing.T) {
 	})
 	ref := source.Ref{Source: source.NetEase, ExternalID: "program:77", Page: 1}
 	resolved, err := c.Resolve(context.Background(), ref, source.QualityLossless)
-	if err != nil || resolved.Track.ExternalID != "program:77" || resolved.Track.Title != "节目标题" || resolved.Stream.URL == "" {
+	if err != nil || resolved.Track.ExternalID != "program:77" || resolved.Track.Title != "节目标题" || resolved.Stream.URL != "https://audio.example/a.mp3" {
 		t.Fatalf("%+v %v", resolved, err)
 	}
 	song := app.SongFromTrack(resolved.Track)

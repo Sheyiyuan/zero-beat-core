@@ -55,11 +55,13 @@ func TestParseSearch(t *testing.T) {
 }
 
 func TestParseResolved(t *testing.T) {
-	body := []byte(`{"code":200,"data":[{
+	const path = "song/enhance/player/url/v1"
+	body := []byte(`{"code":200,"data":[
+		{"id":1,"url":"https://cdn.example/unrelated.mp3","code":200}, {
 		"id":1431292823,"url":"http://cdn.example/song.mp3","br":320000,
 		"code":200,"expi":1200,"type":"mp3","encodeType":"mp3","level":"exhigh","fee":8
 	}]}`)
-	res, err := parseResolved(body, "1431292823")
+	res, err := parseResolved(body, "1431292823", 1431292823, path)
 	if err != nil {
 		t.Fatalf("解析失败: %v", err)
 	}
@@ -70,14 +72,17 @@ func TestParseResolved(t *testing.T) {
 		t.Fatalf("expi 未生效: %v", res.Stream.ExpiresAt)
 	}
 
-	if _, err := parseResolved([]byte(`{"code":200,"data":[{"id":1,"url":"","fee":1,"code":-110}]}`), "1"); err == nil {
+	if _, err := parseResolved([]byte(`{"code":200,"data":[{"id":1,"url":"","fee":1,"code":-110}]}`), "1", 1, path); err == nil {
 		t.Fatal("空地址应报错")
 	}
-	if _, err := parseResolved([]byte(`{"code":200,"data":[]}`), "1"); err == nil {
+	if _, err := parseResolved([]byte(`{"code":200,"data":[]}`), "1", 1, path); err == nil {
 		t.Fatal("空 data 应报错")
 	}
-	if _, err := parseResolved([]byte(`{"code":200,"data":[{"id":1,"url":"http://x","freeTrialInfo":{"start":0}}]}`), "1"); err == nil {
+	if _, err := parseResolved([]byte(`{"code":200,"data":[{"id":1,"url":"http://x","freeTrialInfo":{"start":0}}]}`), "1", 1, path); err == nil {
 		t.Fatal("试听片段应报错")
+	}
+	if res, err := parseResolved(body, "77", 77, path); err == nil || !strings.Contains(err.Error(), "音轨 ID 77") || res.Stream.URL != "" {
+		t.Fatalf("不应接受其他 ID 的音轨: %+v, %v", res, err)
 	}
 }
 

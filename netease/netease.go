@@ -690,7 +690,7 @@ func (c *Client) Resolve(ctx context.Context, ref source.Ref, quality source.Qua
 	if code != 200 {
 		return source.Resolved{}, apiError(int(code), "取流失败", path)
 	}
-	resolved, err := parseResolved(body, ref.ExternalID)
+	resolved, err := parseResolved(body, ref.ExternalID, id, path)
 	if err != nil {
 		return source.Resolved{}, err
 	}
@@ -782,7 +782,7 @@ func encodeTypeFor(q source.Quality) string {
 	return "mp3"
 }
 
-func parseResolved(body []byte, externalID string) (source.Resolved, error) {
+func parseResolved(body []byte, externalID string, audioID int64, path string) (source.Resolved, error) {
 	var data struct {
 		Code int `json:"code"`
 		Data []struct {
@@ -802,12 +802,22 @@ func parseResolved(body []byte, externalID string) (source.Resolved, error) {
 		return source.Resolved{}, fmt.Errorf("netease: 解析取流响应: %w", err)
 	}
 	if data.Code != 0 && data.Code != 200 {
-		return source.Resolved{}, &APIError{Code: data.Code, Message: "取流失败", Path: "song/enhance/player/url/v1"}
+		return source.Resolved{}, &APIError{Code: data.Code, Message: "取流失败", Path: path}
 	}
 	if len(data.Data) == 0 {
-		return source.Resolved{}, &APIError{Code: data.Code, Message: "没有返回音轨", Path: "song/enhance/player/url/v1"}
+		return source.Resolved{}, &APIError{Code: data.Code, Message: "没有返回音轨", Path: path}
 	}
-	track := data.Data[0]
+	index := -1
+	for i := range data.Data {
+		if data.Data[i].ID == audioID {
+			index = i
+			break
+		}
+	}
+	if index < 0 {
+		return source.Resolved{}, fmt.Errorf("netease: %s 未返回请求的音轨 ID %d", path, audioID)
+	}
+	track := data.Data[index]
 	if track.FreeTrialInfo != nil {
 		return source.Resolved{}, fmt.Errorf("netease: 该曲目仅提供试听片段")
 	}
