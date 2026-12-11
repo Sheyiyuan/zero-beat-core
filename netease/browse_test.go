@@ -2,9 +2,6 @@ package netease
 
 import (
 	"context"
-	"crypto/aes"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -27,28 +24,6 @@ func mockBrowseHTTP(t *testing.T, f func(*http.Request) string) {
 		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
 	})
 }
-func linuxParams(t *testing.T, r *http.Request) map[string]string {
-	t.Helper()
-	if err := r.ParseForm(); err != nil {
-		t.Fatal(err)
-	}
-	b, err := hex.DecodeString(r.Form.Get("eparams"))
-	if err != nil || len(b) == 0 || len(b)%aes.BlockSize != 0 {
-		t.Fatal("invalid LinuxAPI request")
-	}
-	cipher, _ := aes.NewCipher([]byte("rFgB&h#%2?^eDg:Q"))
-	for i := 0; i < len(b); i += aes.BlockSize {
-		cipher.Decrypt(b[i:i+aes.BlockSize], b[i:i+aes.BlockSize])
-	}
-	b = b[:len(b)-int(b[len(b)-1])]
-	var d struct {
-		Params map[string]string `json:"params"`
-	}
-	if err := json.Unmarshal(b, &d); err != nil {
-		t.Fatal(err)
-	}
-	return d.Params
-}
 
 const programFixture = `{"code":200,"program":{"id":77,"name":"节目标题","duration":123000,"coverUrl":"//cover","mainSong":{"id":999},"dj":{"userId":12,"nickname":"主播"},"radio":{"id":8,"name":"电台"}}}`
 
@@ -60,9 +35,9 @@ func TestProgramIdentityPlaybackCommentsAndStore(t *testing.T) {
 		switch r.URL.Path {
 		case "/weapi/dj/program/detail":
 			return programFixture
-		case "/api/linux/forward":
-			if p := linuxParams(t, r); p["ids"] != "[999]" {
-				t.Fatalf("program ID used as audio ID: %v", p)
+		case "/weapi/song/enhance/player/url":
+			if err := r.ParseForm(); err != nil || r.Form.Get("params") == "" || r.Form.Get("encSecKey") == "" {
+				t.Fatalf("invalid weapi request: %v", r.Form)
 			}
 			return `{"code":200,"data":[{"id":77,"url":"https://audio.example/wrong.mp3"},{"id":999,"url":"https://audio.example/a.mp3","type":"mp3","br":128000,"code":200}]}`
 		case "/weapi/v1/resource/comments/A_DJ_1_77":

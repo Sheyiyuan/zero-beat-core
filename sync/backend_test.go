@@ -158,7 +158,6 @@ func TestManagedSchemaPreflightWithoutKey(t *testing.T) {
 				MetaFile:                      `{"v":3}`,
 				KeymapFile:                    "future_option = true\n",
 				AnnotationsDir + "/song.json": `{"song_id":"song","future_field":true}`,
-				AccountPath("bilibili"):       `{"v":1,"source":"bilibili","future_field":true}`,
 			}
 			for path, content := range cases {
 				if err := g.writeFile(path, []byte(content), true); err != nil {
@@ -174,6 +173,21 @@ func TestManagedSchemaPreflightWithoutKey(t *testing.T) {
 				if err := g.writeFile(path, nil, false); err != nil {
 					t.Fatal(err)
 				}
+			}
+			// v1 silently ignores legacy accounts/*.age files regardless of envelope format.
+			validMeta, _ := (Meta{V: MetaVersion, CreatedAt: g.now().Unix()}).Encode()
+			if err := g.writeFile(MetaFile, validMeta, true); err != nil {
+				t.Fatal(err)
+			}
+			if err := g.writeFile(AccountPath("bilibili"), []byte(`{"v":99,"source":"bilibili","future_field":true}`), true); err != nil {
+				t.Fatal(err)
+			}
+			h, err := g.WriteCommit(ctx, nil, "legacy account file", g.now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := (&Client{}).validateTree(ctx, g, h, nil); err != nil {
+				t.Fatalf("legacy account file must be silently ignored: %v", err)
 			}
 		})
 	}
@@ -475,16 +489,11 @@ func TestRotationAndInterruptedRecovery(t *testing.T) {
 			if err := a.store.SaveAccountAt("bilibili", []byte(`{"SESSDATA":"secret"}`), 100); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := a.client.Init(ctx, remote, "main", true, "the original long passphrase"); err != nil {
+			if _, err := a.client.Init(ctx, remote, "main", true, ""); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := a.client.SetPassphrase(ctx, "the replacement long passphrase"); err != nil {
-				t.Fatal(err)
-			}
-			b := newTestDevice(t, "b")
-			b.client.opts.Backend = backend
-			if _, err := b.client.Init(ctx, remote, "main", true, "the replacement long passphrase"); err != nil {
-				t.Fatal(err)
+			if _, err := a.client.SetPassphrase(ctx, "the replacement long passphrase"); !errors.Is(err, ErrAccountsSyncDeprecated) {
+				t.Fatalf("SetPassphrase should return ErrAccountsSyncDeprecated, got %v", err)
 			}
 			cfg, err := LoadConfig(a.client.opts.ConfigPath)
 			if err != nil {
@@ -498,8 +507,8 @@ func TestRotationAndInterruptedRecovery(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			oldKey, err := os.ReadFile(a.client.opts.KeyPath)
-			if err != nil {
+			oldKey := []byte("legacy-v0-key")
+			if err := os.WriteFile(a.client.opts.KeyPath, oldKey, 0o600); err != nil {
 				t.Fatal(err)
 			}
 			oldMeta, err := os.ReadFile(filepath.Join(g.Dir, MetaFile))
@@ -556,19 +565,12 @@ func TestInterruptedJoinCannotExportEmptyDatabase(t *testing.T) {
 	if _, err := a.store.CreatePlaylist("remote playlist"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.client.Init(ctx, remote, "main", true, "a sufficiently long passphrase"); err != nil {
+	if _, err := a.client.Init(ctx, remote, "main", true, ""); err != nil {
 		t.Fatal(err)
 	}
 	b := newTestDevice(t, "b")
 	b.client.opts.Backend = BackendGoGit
 	if err := b.client.Configure(remote, "main", true); err != nil {
-		t.Fatal(err)
-	}
-	key, err := LoadKeyState(a.client.opts.KeyPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = key.Save(b.client.opts.KeyPath); err != nil {
 		t.Fatal(err)
 	}
 	cfg, err := LoadConfig(b.client.opts.ConfigPath)

@@ -11,29 +11,11 @@ import (
 )
 
 // inputDigest survives process restarts, unlike the in-memory revision counter.
-// Credentials are hashed as plaintext locally; no secret is written to state.
+// v1 only tracks playlists, annotations, and keymap; local account changes are ignored.
 func (c *Client) inputDigest() (string, error) {
 	snap, err := BuildSnapshot(SnapshotInput{Store: c.opts.Store, KeymapPath: c.opts.KeymapPath, Now: c.now()})
 	if err != nil {
 		return "", err
-	}
-	cfg, err := LoadConfig(c.opts.ConfigPath)
-	if err != nil {
-		return "", err
-	}
-	snap.Files["sync_accounts"] = []byte(fmt.Sprint(cfg.SyncAccounts))
-	if cfg.SyncAccounts {
-		accounts, err := c.opts.Store.ListAccounts()
-		if err != nil {
-			return "", err
-		}
-		for _, a := range accounts {
-			payload, at, err := c.opts.Store.LoadAccountAt(a.Source)
-			if err != nil {
-				return "", err
-			}
-			snap.Files["accounts/"+a.Source] = []byte(fmt.Sprintf("%d\n%s", at, payload))
-		}
 	}
 	// Include invalid/missing keymaps too: they must not invalidate a guard silently.
 	if c.opts.KeymapPath != "" {
@@ -116,11 +98,6 @@ func (c *Client) recoverTransaction(ctx context.Context, g *Git, cfg Config) err
 		}
 		if _, err := ImportSnapshot(ImportInput{Store: c.opts.Store, Dir: c.repoPath(), KeymapPath: c.opts.KeymapPath, ArchiveDir: c.opts.Dir, KeepLocal: true, Now: c.now()}); err != nil {
 			return err
-		}
-		if key != nil {
-			if _, _, err := c.importAccountsFromTree(key, key.KeyVersion); err != nil {
-				return err
-			}
 		}
 
 	case "merging", "prepared":

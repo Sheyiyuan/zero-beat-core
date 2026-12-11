@@ -79,8 +79,19 @@ func TestSnapshotDeterministic(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	legacyCipher := []byte(`{"v":1,"source":"bilibili","key_version":1,"nonce":"abc","ciphertext":"xyz"}`)
+	legacyPath := filepath.Join(repo, filepath.FromSlash(AccountPath("bilibili")))
+	if err := os.MkdirAll(filepath.Dir(legacyPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacyPath, legacyCipher, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if err := WriteSnapshot(repo, first); err != nil {
 		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(legacyPath); err != nil || !bytes.Equal(got, legacyCipher) {
+		t.Fatalf("WriteSnapshot 不应修改或删除旧加密凭证文件: err=%v", err)
 	}
 	second, err := BuildSnapshot(SnapshotInput{
 		Store: st, KeymapPath: keymapPath, Key: key, KeyVersion: 1, Device: "dev1",
@@ -101,8 +112,14 @@ func TestSnapshotDeterministic(t *testing.T) {
 			t.Fatalf("文件 %s 两次导出不一致", path)
 		}
 	}
-	if first.Playlists != 3 || first.Annotations != 1 || first.Accounts != 1 {
+	if first.Playlists != 3 || first.Annotations != 1 || first.Accounts != 0 {
 		t.Fatalf("导出计数不符: %+v", first)
+	}
+	if _, ok := first.Files[AccountPath("bilibili")]; ok {
+		t.Fatal("v1 快照不应导出 accounts/*.age")
+	}
+	if len(first.Warnings) == 0 || first.Warnings[0] != AccountsSyncDeprecatedWarning {
+		t.Fatalf("传入密钥时应提示登录凭证同步已弃用: %+v", first.Warnings)
 	}
 }
 

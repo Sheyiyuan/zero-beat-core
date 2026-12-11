@@ -8,6 +8,9 @@ import (
 	"strings"
 
 	"github.com/sheyiyuan/zero-beat-core/library"
+	"github.com/sheyiyuan/zero-beat-core/lyrics"
+	"github.com/sheyiyuan/zero-beat-core/source"
+	localsource "github.com/sheyiyuan/zero-beat-core/source/local"
 	"github.com/sheyiyuan/zero-beat-core/store"
 )
 
@@ -170,6 +173,7 @@ func (s *Service) RescanLibraryContext(ctx context.Context, playlistID string) (
 		_ = s.store.UpdatePlaylistScan(playlist.ID, "error", err.Error())
 		return out, err
 	}
+	s.cacheScannedLocalLyrics(ctx, items)
 	// 扫描结果只影响仅本机数据（文件夹歌单与本地曲目都不进同步），
 	// 所以不 bump 同步版本号：否则每次打开歌单都会触发一轮无意义的同步。
 	for path := range wasPresent {
@@ -348,6 +352,7 @@ func (s *Service) ApplyResourceScan(id, root, title string, files []library.File
 	if err != nil {
 		return out, err
 	}
+	s.cacheResourceLocalLyrics(items, texts)
 	for _, old := range previous {
 		if old.Present && !present[old.Path] {
 			out.Missing++
@@ -356,4 +361,53 @@ func (s *Service) ApplyResourceScan(id, root, title string, files []library.File
 	out.Scanned = len(files)
 	out.Playlist, err = s.store.Playlist(id)
 	return out, err
+}
+
+// cacheScannedLocalLyrics 在文件夹扫描落地后，顺手把本地歌曲的同目录 .lrc 或内嵌歌词
+// 写入 lyric_cache，方便后续离线语义检索与秒开歌词；任何失败都静默忽略，不影响扫描主流程。
+func (s *Service) cacheScannedLocalLyrics(ctx context.Context, items []store.LibraryItem) {
+	if s.store == nil || len(items) == 0 {
+		return
+	}
+	cfg, _ := localLyricsConfigAt(s.dataDir)
+	localSrc := localsource.New(s.store, cfg)
+	for _, item := range items {
+		if ctx != nil && ctx.Err() != nil {
+			return
+		}
+		if item.Song.Source != string(source.Local) {
+			continue
+		}
+		if b, _, err := s.store.LyricBinding(item.Song.ID); err == nil && !b.Empty() {
+			continue
+		}
+		lines, label, err := localSrc.Lyrics(ctx, RefFromSong(item.Song))
+		if err != nil || len(lines) == 0 {
+			continue
+		}
+		s.saveLyricCache(item.Song.ID, lines, label, store.BindingAuto)
+	}
+}
+
+func (s *Service) cacheResourceLocalLyrics(items []store.LibraryItem, texts map[string]string) {
+	if s.store == nil || len(items) == 0 || len(texts) == 0 {
+		return
+	}
+	for _, item := range items {
+		if item.Song.Source != string(source.Local) {
+			continue
+		}
+		raw := strings.TrimSpace(texts[item.Song.ID])
+		if raw == "" {
+			continue
+		}
+		if b, _, err := s.store.LyricBinding(item.Song.ID); err == nil && !b.Empty() {
+			continue
+		}
+		lines := lyrics.ParseLocalLRC(raw)
+		if len(lines) == 0 {
+			continue
+		}
+		s.saveLyricCache(item.Song.ID, lines, "本地歌词", store.BindingAuto)
+	}
 }

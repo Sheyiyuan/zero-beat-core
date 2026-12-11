@@ -1,7 +1,6 @@
 package sync
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/url"
 	"os"
@@ -172,38 +171,9 @@ func BuildSnapshot(in SnapshotInput) (Snapshot, error) {
 		}
 	}
 
+	// v1 已弃用登录凭证同步：不再读取、加密或写入 accounts/*.age。
 	if len(in.Key) > 0 {
-		accounts, err := in.Store.ListAccounts()
-		if err != nil {
-			return snap, err
-		}
-		for _, info := range accounts {
-			payload, updatedAt, err := in.Store.LoadAccountAt(info.Source)
-			if err != nil {
-				snap.Warnings = append(snap.Warnings, "读取登录态失败："+info.Source)
-				continue
-			}
-			var session map[string]string
-			if err := json.Unmarshal(payload, &session); err != nil {
-				snap.Warnings = append(snap.Warnings, "登录态格式无效："+info.Source)
-				continue
-			}
-			if len(session) == 0 {
-				continue
-			}
-			cred := Credential{Source: info.Source, UpdatedAt: updatedAt, Device: in.Device, Session: session}
-			if reused, ok := reuseAccountCiphertext(in.ExistingDir, in.Key, in.KeyVersion, cred); ok {
-				snap.Files[AccountPath(info.Source)] = reused
-				snap.Accounts++
-				continue
-			}
-			sealed, err := EncryptCredential(in.Key, info.Source, in.KeyVersion, cred)
-			if err != nil {
-				return snap, err
-			}
-			snap.Files[AccountPath(info.Source)] = sealed
-			snap.Accounts++
-		}
+		snap.Warnings = appendUnique(snap.Warnings, AccountsSyncDeprecatedWarning)
 	}
 	return snap, nil
 }
@@ -212,38 +182,6 @@ func BuildSnapshot(in SnapshotInput) (Snapshot, error) {
 func keymapInvalid(path string) bool {
 	km, _, err := keymap.LoadWithWarnings(path)
 	return err != nil || km == nil
-}
-
-// reuseAccountCiphertext 在明文（音源、更新时间、会话）未变时沿用已有密文。
-// 信封带随机 nonce，如果每次都重新加密，仓库每轮都会产生一次无意义提交。
-func reuseAccountCiphertext(repoDir string, key []byte, keyVersion int, cred Credential) ([]byte, bool) {
-	if repoDir == "" || len(key) == 0 {
-		return nil, false
-	}
-	data, err := readRepoFile(repoDir, AccountPath(cred.Source))
-	if err != nil {
-		return nil, false
-	}
-	existing, err := DecryptCredential(key, cred.Source, keyVersion, data)
-	if err != nil {
-		return nil, false
-	}
-	if existing.UpdatedAt != cred.UpdatedAt || !sameSession(existing.Session, cred.Session) {
-		return nil, false
-	}
-	return data, true
-}
-
-func sameSession(a, b map[string]string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for k, v := range a {
-		if b[k] != v {
-			return false
-		}
-	}
-	return true
 }
 
 func playlistFileFromSnapshot(p store.PlaylistSnapshot) PlaylistFile {

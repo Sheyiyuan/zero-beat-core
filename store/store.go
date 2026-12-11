@@ -204,6 +204,22 @@ CREATE TABLE IF NOT EXISTS library_files (
 );
 CREATE INDEX IF NOT EXISTS idx_library_files_song ON library_files(song_id);
 CREATE INDEX IF NOT EXISTS idx_library_files_hash ON library_files(content_hash);
+CREATE TABLE IF NOT EXISTS lyric_cache (
+	song_id    TEXT PRIMARY KEY,
+	plain_text TEXT NOT NULL DEFAULT '',
+	synced_lrc TEXT NOT NULL DEFAULT '',
+	source     TEXT NOT NULL DEFAULT '',
+	scope      TEXT NOT NULL DEFAULT '',
+	fetched_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS track_tags (
+	song_id      TEXT PRIMARY KEY,
+	tags_json    TEXT NOT NULL DEFAULT '[]',
+	summary      TEXT NOT NULL DEFAULT '',
+	instrumental INTEGER NOT NULL DEFAULT -1,
+	energy       TEXT NOT NULL DEFAULT '',
+	updated_at   INTEGER NOT NULL DEFAULT 0
+);
 `
 
 // Open 打开（或创建）数据库并建表。

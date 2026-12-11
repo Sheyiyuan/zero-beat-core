@@ -674,9 +674,14 @@ func (c *Client) Resolve(ctx context.Context, ref source.Ref, quality source.Qua
 	path := "song/enhance/player/url/v1"
 	if program != nil {
 		// 节目 mainSong 使用标准取流接口；V1 会对公开节目返回 -462。
-		svc := &neaservice.SongUrlService{ID: strconv.FormatInt(id, 10), Br: "320000", SkipUNM: true}
+		// 避免使用 netease-music 默认的 linuxapi（上游网关已返回 502），改走 weapi。
 		path = "song/enhance/player/url"
-		code, body = svc.SongUrl()
+		code, body, _ = neautil.CreateRequest("POST", musicHost+"/weapi/song/enhance/player/url", map[string]string{
+			"ids": "[" + strconv.FormatInt(id, 10) + "]",
+			"br":  "320000",
+		}, &neautil.Options{
+			Crypto: "weapi",
+		})
 	} else {
 		svc := &neaservice.SongUrlV1Service{ID: strconv.FormatInt(id, 10), Level: levelFor(quality), SkipUNM: true, EncodeType: encodeTypeFor(quality)}
 		code, body, err = svc.SongUrl()

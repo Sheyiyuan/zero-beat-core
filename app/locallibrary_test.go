@@ -292,3 +292,31 @@ func TestSetLibraryRootMovesFolder(t *testing.T) {
 		t.Fatalf("歌单内容应换成新目录: %+v", items)
 	}
 }
+
+func TestAddLocalFolderCachesSidecarLRC(t *testing.T) {
+	st := openTestStore(t)
+	dir := t.TempDir()
+	writeAudio(t, filepath.Join(dir, "night.flac"), false, "夜航星")
+	if err := os.WriteFile(filepath.Join(dir, "night.lrc"), []byte("[00:01.00]抬头看见夜航星\n[00:05.00]照亮银河系"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	svc := New(nil, st, nil)
+	playlist, _, err := svc.AddLocalFolder(dir)
+	if err != nil {
+		t.Fatalf("扫描文件夹失败: %v", err)
+	}
+	songs, err := st.PlaylistSongs(playlist.ID)
+	if err != nil || len(songs) != 1 {
+		t.Fatalf("歌单曲目不符: %+v err=%v", songs, err)
+	}
+	cached, ok, err := st.GetLyricCache(songs[0].ID)
+	if err != nil || !ok {
+		t.Fatalf("扫描本地文件夹时应顺手缓存同目录 .lrc: ok=%v err=%v", ok, err)
+	}
+	if cached.Scope != string(store.BindingAuto) || cached.Source != "本地 LRC" {
+		t.Fatalf("本地缓存元信息不符: %+v", cached)
+	}
+	if cached.PlainText != "抬头看见夜航星\n照亮银河系" {
+		t.Fatalf("本地缓存纯文本不符: %q", cached.PlainText)
+	}
+}

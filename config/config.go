@@ -5,21 +5,29 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
-const appDirName = "zero-beat"
+const (
+	appDirName = "zero-beat"
+	// EnvDataDir 允许通过环境变量显式指定数据目录，用于多环境隔离或开发期避免影响日常库。
+	EnvDataDir = "ZERO_DATA_DIR"
+)
 
-// DataDir 返回应用数据目录（默认 ~/.config/zero-beat）。
+// DataDir 返回应用数据目录（优先读取 ZERO_DATA_DIR，默认 ~/.config/zero-beat）。
 func DataDir() (string, error) {
-	base, err := os.UserConfigDir()
-	if err != nil {
-		home, herr := os.UserHomeDir()
-		if herr != nil {
-			return "", fmt.Errorf("config: 无法确定配置目录: %w", err)
+	dir := strings.TrimSpace(os.Getenv(EnvDataDir))
+	if dir == "" {
+		base, err := os.UserConfigDir()
+		if err != nil {
+			home, herr := os.UserHomeDir()
+			if herr != nil {
+				return "", fmt.Errorf("config: 无法确定配置目录: %w", err)
+			}
+			base = filepath.Join(home, ".config")
 		}
-		base = filepath.Join(home, ".config")
+		dir = filepath.Join(base, appDirName)
 	}
-	dir := filepath.Join(base, appDirName)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", fmt.Errorf("config: 创建数据目录: %w", err)
 	}

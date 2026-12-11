@@ -22,9 +22,11 @@ import (
 type lyricFake struct {
 	*baseFake
 	byRef map[string][]lyrics.Line
+	calls int
 }
 
 func (f *lyricFake) Lyrics(_ context.Context, ref source.Ref) ([]lyrics.Line, string, error) {
+	f.calls++
 	if lines, ok := f.byRef[ref.ExternalID]; ok {
 		return lines, "测试歌词", nil
 	}
@@ -412,5 +414,80 @@ func TestRelocateLocalBindingKeepsOffset(t *testing.T) {
 	}
 	if portable, ok := st.PortableLyricBinding(song.ID); !ok || portable.OffsetMS != 0 {
 		t.Fatalf("换源的新绑定应从 0 开始: %+v", portable)
+	}
+}
+
+func TestLyricsReadThroughCacheAndInvalidationOnBindClear(t *testing.T) {
+	st, fake, song := lyricFixture(t)
+	fake.byRef["1"] = []lyrics.Line{
+		{StartMS: 1200, Text: "Hello World", Translation: "你好世界"},
+		{StartMS: 3500, Text: "Second Line"},
+	}
+	svc := New(source.NewRegistry(fake), st, nil)
+
+	// 首次调用：未命中缓存，请求远端并写入 lyric_cache
+	first := svc.Lyrics(context.Background(), song)
+	if fake.calls != 1 {
+		t.Fatalf("首次调用应请求远端 1 次，实际 %d", fake.calls)
+	}
+	if len(first.Lines) != 2 || first.Lines[0].Text != "Hello World" || first.Lines[0].Translation != "你好世界" {
+		t.Fatalf("首次结果不符: %+v", first)
+	}
+	cached, ok, err := st.GetLyricCache(song.ID)
+	if err != nil || !ok || cached.Scope != string(store.BindingAuto) || !strings.Contains(cached.PlainText, "你好世界") {
+		t.Fatalf("首次调用应写入 lyric_cache: cached=%+v ok=%v err=%v", cached, ok, err)
+	}
+
+	// 第二次调用：命中缓存，不再请求远端，且完整保留时间轴与译文
+	second := svc.Lyrics(context.Background(), song)
+	if fake.calls != 1 {
+		t.Fatalf("二次调用应命中缓存不再请求远端，实际 calls=%d", fake.calls)
+	}
+	if len(second.Lines) != 2 || second.Lines[0].StartMS != 1200 || second.Lines[0].Text != "Hello World" || second.Lines[0].Translation != "你好世界" {
+		t.Fatalf("缓存命中还原的歌词不符: %+v", second.Lines)
+	}
+	if second.Source != first.Source || second.OffsetKey != store.BindingAuto {
+		t.Fatalf("缓存命中元信息不符: %+v", second)
+	}
+
+	// 换绑后旧缓存应自动失效；下一次 Lyrics 拉取新绑定并缓存
+	cand := LyricCandidate{Kind: store.BindingKindSource, Source: "fake", ExternalID: "2", Page: 1, Title: "晴天"}
+	if _, _, err := svc.BindLyrics(context.Background(), song, cand); err != nil {
+		t.Fatalf("绑定失败: %v", err)
+	}
+	if _, ok, err := st.GetLyricCache(song.ID); err != nil || ok {
+		t.Fatalf("BindLyrics 后旧缓存应失效: ok=%v err=%v", ok, err)
+	}
+	callsAfterBind := fake.calls // PreviewLyricBinding 调用过 1 次
+	boundRes := svc.Lyrics(context.Background(), song)
+	if fake.calls != callsAfterBind+1 {
+		t.Fatalf("换绑后首次 Lyrics 应重新拉取: calls=%d want=%d", fake.calls, callsAfterBind+1)
+	}
+	if !boundRes.Bound || boundRes.OffsetKey != store.BindingPortable || len(boundRes.Lines) != 1 || boundRes.Lines[0].Text != "绑定来源" {
+		t.Fatalf("换绑后结果不符: %+v", boundRes)
+	}
+	// 再次调用应命中绑定缓存
+	boundCached := svc.Lyrics(context.Background(), song)
+	if fake.calls != callsAfterBind+1 {
+		t.Fatalf("换绑后二次 Lyrics 应命中缓存: calls=%d want=%d", fake.calls, callsAfterBind+1)
+	}
+	if !boundCached.Bound || boundCached.Binding == nil || boundCached.Lines[0].Text != "绑定来源" {
+		t.Fatalf("换绑缓存命中结果不符: %+v", boundCached)
+	}
+
+	// 解绑后缓存应自动失效；下一次 Lyrics 重新拉取自动来源
+	if err := svc.ClearLyricBinding(song.ID); err != nil {
+		t.Fatalf("解绑失败: %v", err)
+	}
+	if _, ok, err := st.GetLyricCache(song.ID); err != nil || ok {
+		t.Fatalf("ClearLyricBinding 后缓存应失效: ok=%v err=%v", ok, err)
+	}
+	callsAfterClear := fake.calls
+	autoAgain := svc.Lyrics(context.Background(), song)
+	if fake.calls != callsAfterClear+1 {
+		t.Fatalf("解绑后首次 Lyrics 应重新拉取自动来源: calls=%d want=%d", fake.calls, callsAfterClear+1)
+	}
+	if autoAgain.Bound || autoAgain.OffsetKey != store.BindingAuto || len(autoAgain.Lines) != 2 {
+		t.Fatalf("解绑后结果不符: %+v", autoAgain)
 	}
 }

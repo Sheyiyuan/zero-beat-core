@@ -1,0 +1,290 @@
+package daemon
+
+import (
+	"context"
+	"encoding/json"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/sheyiyuan/zero-beat-core/control"
+	"github.com/sheyiyuan/zero-beat-core/lyrics"
+	"github.com/sheyiyuan/zero-beat-core/source"
+	"github.com/sheyiyuan/zero-beat-core/store"
+)
+
+type fakeLyricsSource struct {
+	fakeSource
+	lyricsByID map[string][]lyrics.Line
+	calls      atomic.Int32
+}
+
+func (f *fakeLyricsSource) Lyrics(_ context.Context, ref source.Ref) ([]lyrics.Line, string, error) {
+	f.calls.Add(1)
+	if lines, ok := f.lyricsByID[ref.ExternalID]; ok {
+		return lines, "fake-netease", nil
+	}
+	return nil, "", nil
+}
+
+func TestDaemonSemanticAndLyricsRPC(t *testing.T) {
+	src := &fakeLyricsSource{
+		fakeSource: fakeSource{id: source.NetEase},
+		lyricsByID: map[string][]lyrics.Line{
+			"1001": {
+				{StartMS: 1000, Text: "夜色温柔洒满江岸"},
+				{StartMS: 5500, Text: "一盏孤灯照亮雨后的长街"},
+				{StartMS: 11200, Text: "风吹过旧书店的屋檐"},
+			},
+		},
+	}
+	d, dir, _ := startTestDaemon(t, Options{
+		Sources: source.NewRegistry(src),
+	})
+
+	songA := store.NormalizeSong(store.Song{
+		Source:   string(source.NetEase),
+		RemoteID: "1001",
+		Title:    "雨夜长街",
+		Artist:   "林夕乐队",
+		Album:    "深夜电台",
+		Duration: 210,
+	})
+	songB := store.NormalizeSong(store.Song{
+		Source:   string(source.NetEase),
+		RemoteID: "1002",
+		Title:    "晨光钢琴曲",
+		Artist:   "白噪音室",
+		Album:    "专注时刻",
+		Duration: 185,
+	})
+	songC := store.NormalizeSong(store.Song{
+		Source:   string(source.NetEase),
+		RemoteID: "1003",
+		Title:    "未打标曲目",
+		Artist:   "独立音乐人",
+		Album:    "草稿集",
+		Duration: 160,
+	})
+	seedSongs(t, d, songA, songB, songC)
+
+	pl, err := d.Session().Store().CreatePlaylist("夜间清单")
+	if err != nil {
+		t.Fatalf("CreatePlaylist: %v", err)
+	}
+	if err := d.Session().Store().AddSongToPlaylist(pl.ID, songA); err != nil {
+		t.Fatalf("AddSongToPlaylist songA: %v", err)
+	}
+	if err := d.Session().Store().AddSongToPlaylist(pl.ID, songC); err != nil {
+		t.Fatalf("AddSongToPlaylist songC: %v", err)
+	}
+
+	// 1. library.lyrics.get: fetch=false 未命中缓存时不触发拉取。
+	var lyrResp rpcLyricsGetResult
+	raw := callJSONRPC(t, dir, "library.lyrics.get", map[string]any{
+		"song_id": songA.ID,
+		"fetch":   false,
+	})
+	if err := json.Unmarshal(raw, &lyrResp); err != nil {
+		t.Fatalf("unmarshal lyrics.get(fetch=false): %v", err)
+	}
+	if lyrResp.Cached || lyrResp.SongID != songA.ID || src.calls.Load() != 0 {
+		t.Fatalf("expected cache miss without fetch, got %+v calls=%d", lyrResp, src.calls.Load())
+	}
+
+	// 2. library.lyrics.get: 默认 fetch=true 触发 Read-Through 缓存并落库。
+	raw = callJSONRPC(t, dir, "library.lyrics.get", map[string]any{
+		"song_id": songA.ID,
+	})
+	if err := json.Unmarshal(raw, &lyrResp); err != nil {
+		t.Fatalf("unmarshal lyrics.get(fetch=true): %v", err)
+	}
+	if !lyrResp.Cached || !strings.Contains(lyrResp.PlainText, "雨后的长街") || !strings.Contains(lyrResp.SyncedLRC, "[00:05.500]") || lyrResp.FetchedAt == "" {
+		t.Fatalf("unexpected Read-Through lyrics result: %+v", lyrResp)
+	}
+	if src.calls.Load() != 1 {
+		t.Fatalf("expected 1 source Lyrics call, got %d", src.calls.Load())
+	}
+
+	// 再次查询应直接命中缓存，不再请求音源。
+	raw = callJSONRPC(t, dir, "library.lyrics.get", map[string]any{
+		"song_id": songA.ID,
+	})
+	if err := json.Unmarshal(raw, &lyrResp); err != nil {
+		t.Fatalf("unmarshal lyrics.get(cached): %v", err)
+	}
+	if !lyrResp.Cached || src.calls.Load() != 1 {
+		t.Fatalf("expected cache hit without refetch, got %+v calls=%d", lyrResp, src.calls.Load())
+	}
+
+	// 3. library.tags.untagged: 初始全部未打标；支持歌单过滤与分页。
+	var untaggedResp struct {
+		Items  []rpcLibraryTrack `json:"items"`
+		Offset int               `json:"offset"`
+		Limit  int               `json:"limit"`
+		Total  int               `json:"total"`
+	}
+	raw = callJSONRPC(t, dir, "library.tags.untagged", map[string]any{
+		"limit":  2,
+		"offset": 0,
+	})
+	if err := json.Unmarshal(raw, &untaggedResp); err != nil {
+		t.Fatalf("unmarshal tags.untagged: %v", err)
+	}
+	if untaggedResp.Total != 3 || len(untaggedResp.Items) != 2 || untaggedResp.Limit != 2 {
+		t.Fatalf("unexpected untagged page: %+v", untaggedResp)
+	}
+
+	// 4. library.tags.set: 批量打标 songA 与 songB。
+	isVocal := false
+	isInstrumental := true
+	raw = callJSONRPC(t, dir, "library.tags.set", map[string]any{
+		"items": []map[string]any{
+			{
+				"song_id":      songA.ID,
+				"tags":         []string{"深夜", "民谣", "雨天"},
+				"summary":      "雨夜漫步听的温柔民谣",
+				"instrumental": isVocal,
+				"energy":       "low",
+			},
+			{
+				"song_id":      songB.ID,
+				"tags":         []string{"专注", "钢琴"},
+				"summary":      "适合编程与阅读的轻快钢琴曲",
+				"instrumental": isInstrumental,
+				"energy":       "medium",
+			},
+		},
+	})
+	var setResp struct {
+		Updated int `json:"updated"`
+	}
+	if err := json.Unmarshal(raw, &setResp); err != nil || setResp.Updated != 2 {
+		t.Fatalf("unexpected tags.set batch response: %s (%v)", raw, err)
+	}
+
+	// 5. library.tags.get: 查询已打标与未打标曲目。
+	var tagsResp rpcTagsGetResult
+	raw = callJSONRPC(t, dir, "library.tags.get", map[string]any{"song_id": songA.ID})
+	if err := json.Unmarshal(raw, &tagsResp); err != nil {
+		t.Fatalf("unmarshal tags.get: %v", err)
+	}
+	if !tagsResp.Found || tagsResp.Energy != "low" || tagsResp.Instrumental == nil || *tagsResp.Instrumental != false ||
+		!slices.Contains(tagsResp.Tags, "深夜") || tagsResp.UpdatedAt == "" {
+		t.Fatalf("unexpected tags.get for songA: %+v", tagsResp)
+	}
+
+	raw = callJSONRPC(t, dir, "library.tags.get", map[string]any{"song_id": songC.ID})
+	if err := json.Unmarshal(raw, &tagsResp); err != nil {
+		t.Fatalf("unmarshal tags.get(untagged): %v", err)
+	}
+	if tagsResp.Found || len(tagsResp.Tags) != 0 {
+		t.Fatalf("expected found=false for songC, got %+v", tagsResp)
+	}
+
+	// 6. library.tags.untagged: 打标后仅剩 songC（歌单范围内同样只剩 songC）。
+	raw = callJSONRPC(t, dir, "library.tags.untagged", map[string]any{
+		"playlist_id": pl.ID,
+	})
+	if err := json.Unmarshal(raw, &untaggedResp); err != nil {
+		t.Fatalf("unmarshal tags.untagged(playlist): %v", err)
+	}
+	if untaggedResp.Total != 1 || len(untaggedResp.Items) != 1 || untaggedResp.Items[0].ID != songC.ID {
+		t.Fatalf("expected only songC untagged in playlist, got %+v", untaggedResp)
+	}
+
+	// 7. search.semantic: 中文歌词命中返回 lyric_snippet 与可播放的 song_id / track_ref。
+	var semResp struct {
+		Items  []rpcSemanticSearchHit `json:"items"`
+		Offset int                    `json:"offset"`
+		Limit  int                    `json:"limit"`
+		Total  int                    `json:"total"`
+	}
+	hasLyrics := true
+	raw = callJSONRPC(t, dir, "search.semantic", map[string]any{
+		"query":      "雨后的长街",
+		"has_lyrics": hasLyrics,
+		"energy":     "low",
+	})
+	if err := json.Unmarshal(raw, &semResp); err != nil {
+		t.Fatalf("unmarshal search.semantic: %v", err)
+	}
+	if semResp.Total != 1 || len(semResp.Items) != 1 {
+		t.Fatalf("expected 1 semantic hit for Chinese lyrics, got %+v", semResp)
+	}
+	hit := semResp.Items[0]
+	if hit.SongID != songA.ID || hit.Song.ID != songA.ID || hit.TrackRef.ExternalID != "1001" {
+		t.Fatalf("unexpected hit track identity: %+v", hit)
+	}
+	if !hit.HasLyrics || !slices.Contains(hit.MatchedFields, "lyrics") || !strings.Contains(hit.LyricSnippet, "雨后的长街") {
+		t.Fatalf("expected lyrics match with Chinese snippet, got %+v", hit)
+	}
+
+	// 验证 search.semantic 返回的 track_ref 可直接交给 player.play 播放，
+	// 并且播放后省略 song_id 的 library.lyrics.get / library.tags.get 会默认命中当前曲目。
+	callJSONRPC(t, dir, "player.play", map[string]any{
+		"track_ref": hit.TrackRef,
+	})
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if cur := d.Session().Snapshot().Player.Current; cur != nil && store.NormalizeSong(*cur).ID == songA.ID {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	raw = callJSONRPC(t, dir, "library.lyrics.get", nil)
+	if err := json.Unmarshal(raw, &lyrResp); err != nil {
+		t.Fatalf("unmarshal current lyrics.get: %v", err)
+	}
+	if lyrResp.SongID != songA.ID || !lyrResp.Cached {
+		t.Fatalf("expected current song lyrics cache hit, got %+v", lyrResp)
+	}
+
+	raw = callJSONRPC(t, dir, "library.tags.get", nil)
+	if err := json.Unmarshal(raw, &tagsResp); err != nil {
+		t.Fatalf("unmarshal current tags.get: %v", err)
+	}
+	if tagsResp.SongID != songA.ID || !tagsResp.Found {
+		t.Fatalf("expected current song tags hit, got %+v", tagsResp)
+	}
+
+	// 8. search.semantic: 纯音乐 + 标签过滤命中 songB。
+	raw = callJSONRPC(t, dir, "search.semantic", map[string]any{
+		"tags":          []string{"钢琴", "不存在的标签"},
+		"match_any_tag": true,
+		"instrumental":  true,
+	})
+	if err := json.Unmarshal(raw, &semResp); err != nil {
+		t.Fatalf("unmarshal search.semantic(instrumental): %v", err)
+	}
+	if semResp.Total != 1 || len(semResp.Items) != 1 || semResp.Items[0].SongID != songB.ID {
+		t.Fatalf("expected songB for instrumental+match_any_tag search, got %+v", semResp)
+	}
+
+	// 9. library.tags.set: 单条模式写入 songC 标签，之后 untagged 清零。
+	raw = callJSONRPC(t, dir, "library.tags.set", map[string]any{
+		"song_id": songC.ID,
+		"tags":    []string{"独立"},
+		"summary": "独立音乐草稿",
+	})
+	if err := json.Unmarshal(raw, &setResp); err != nil || setResp.Updated != 1 {
+		t.Fatalf("unexpected single tags.set response: %s (%v)", raw, err)
+	}
+	raw = callJSONRPC(t, dir, "library.tags.untagged", nil)
+	if err := json.Unmarshal(raw, &untaggedResp); err != nil {
+		t.Fatalf("unmarshal final tags.untagged: %v", err)
+	}
+	if untaggedResp.Total != 0 || len(untaggedResp.Items) != 0 {
+		t.Fatalf("expected 0 untagged songs after tagging songC, got %+v", untaggedResp)
+	}
+
+	// 10. 参数校验：library.tags.set 缺少 song_id 与 items 应返回错误。
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := control.CallRPC(ctx, dir, "library.tags.set", json.RawMessage(`{}`), func(json.RawMessage) error { return nil }); err == nil {
+		t.Fatalf("expected error for empty library.tags.set params")
+	}
+}

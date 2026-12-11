@@ -148,11 +148,15 @@ func archivePath(dir string, now time.Time) string {
 	return candidate
 }
 
-// 旧 state 的 credential_warnings 同时存了普通警告；关闭登录态同步时只隐藏
-// 登录态/密钥提示，保留 keymap、仓库升级等仍然需要用户关注的提示。
+// 旧 state 的 credential_warnings 同时存了普通警告；v1 弃用登录态同步后隐藏
+// 旧版密钥/解密错误，保留 v1 弃用提示以及 keymap、仓库升级等普通警告。
 func withoutAccountWarnings(warnings []string, keyIssue string) []string {
 	var kept []string
 	for _, warning := range warnings {
+		if warning == AccountsSyncDeprecatedWarning {
+			kept = append(kept, warning)
+			continue
+		}
 		account := warning == keyIssue
 		for _, prefix := range []string{ErrKeyMissing.Error(), ErrKeyMismatch.Error(), "登录态", "远端登录态", "读取登录态", "更新本地登录态"} {
 			account = account || strings.HasPrefix(warning, prefix)

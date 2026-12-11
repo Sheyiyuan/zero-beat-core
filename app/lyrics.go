@@ -115,28 +115,59 @@ func (s *Service) Lyrics(ctx context.Context, song store.Song) LyricsResult {
 	if len(cfgWarnings) > 0 && out.Warning == "" {
 		out.Warning = strings.Join(cfgWarnings, "；")
 	}
-	var degradation string
+
+	var (
+		binding store.LyricBinding
+		scope   = store.BindingAuto
+	)
 	if s.store != nil {
-		if binding, scope, err := s.store.LyricBinding(song.ID); err == nil && !binding.Empty() {
-			lines, label, berr := s.linesForBinding(ctx, song, binding, cfg)
-			if len(lines) > 0 {
-				out.Lines = lines
-				out.Source = label
-				out.Bound = true
+		if b, sc, err := s.store.LyricBinding(song.ID); err == nil && !b.Empty() {
+			binding = b
+			scope = sc
+		}
+		if entry, ok, err := s.store.GetLyricCache(song.ID); err == nil && ok &&
+			entry.Scope == string(scope) &&
+			(strings.TrimSpace(entry.SyncedLRC) != "" || strings.TrimSpace(entry.PlainText) != "") {
+			if cachedLines := parseCachedLyrics(entry); len(cachedLines) > 0 {
+				out.Lines = cachedLines
+				out.Source = entry.Source
 				out.OffsetKey = scope
-				out.BindingKind = scope
 				out.OffsetMS = s.store.LyricOffset(song.ID, scope)
-				bound := binding
-				out.Binding = &bound
+				if !binding.Empty() {
+					out.Bound = true
+					out.BindingKind = scope
+					bound := binding
+					out.Binding = &bound
+				}
 				return out
 			}
-			degradation = bindingFailure(binding, berr)
 		}
+	}
+
+	var degradation string
+	if s.store != nil && !binding.Empty() {
+		lines, label, berr := s.linesForBinding(ctx, song, binding, cfg)
+		if len(lines) > 0 {
+			out.Lines = lines
+			out.Source = label
+			out.Bound = true
+			out.OffsetKey = scope
+			out.BindingKind = scope
+			out.OffsetMS = s.store.LyricOffset(song.ID, scope)
+			bound := binding
+			out.Binding = &bound
+			s.saveLyricCache(song.ID, lines, label, scope)
+			return out
+		}
+		degradation = bindingFailure(binding, berr)
 	}
 	out.Lines, out.Source = s.autoLyrics(ctx, song)
 	out.OffsetKey = store.BindingAuto
 	if s.store != nil {
 		out.OffsetMS = s.store.LyricOffset(song.ID, store.BindingAuto)
+		if len(out.Lines) > 0 {
+			s.saveLyricCache(song.ID, out.Lines, out.Source, store.BindingAuto)
+		}
 	}
 	if degradation != "" {
 		out.Degraded = true
@@ -147,6 +178,75 @@ func (s *Service) Lyrics(ctx context.Context, song store.Song) LyricsResult {
 		}
 	}
 	return out
+}
+
+func (s *Service) saveLyricCache(songID string, lines []lyrics.Line, sourceLabel string, scope store.BindingScope) {
+	if s.store == nil || songID == "" || len(lines) == 0 {
+		return
+	}
+	_ = s.store.SaveLyricCache(store.LyricCacheEntry{
+		SongID:    songID,
+		PlainText: extractPlainText(lines),
+		SyncedLRC: formatLRCLines(lines),
+		Source:    sourceLabel,
+		Scope:     string(scope),
+		FetchedAt: time.Now(),
+	})
+}
+
+func formatLRCLines(lines []lyrics.Line) string {
+	var b strings.Builder
+	for _, l := range lines {
+		text := strings.TrimSpace(l.Text)
+		if text == "" {
+			continue
+		}
+		ms := l.StartMS
+		if ms < 0 {
+			ms = 0
+		}
+		min := ms / 60000
+		sec := (ms % 60000) / 1000
+		rem := ms % 1000
+		fmt.Fprintf(&b, "[%02d:%02d.%03d]%s\n", min, sec, rem, text)
+		if trans := strings.TrimSpace(l.Translation); trans != "" && trans != text {
+			fmt.Fprintf(&b, "[%02d:%02d.%03d]%s\n", min, sec, rem, trans)
+		}
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+func extractPlainText(lines []lyrics.Line) string {
+	parts := make([]string, 0, len(lines))
+	for _, l := range lines {
+		text := strings.TrimSpace(l.Text)
+		if text != "" {
+			parts = append(parts, text)
+		}
+		if trans := strings.TrimSpace(l.Translation); trans != "" && trans != text {
+			parts = append(parts, trans)
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+func parseCachedLyrics(entry store.LyricCacheEntry) []lyrics.Line {
+	if synced := strings.TrimSpace(entry.SyncedLRC); synced != "" {
+		if parsed := lyrics.MergeSameTimestamp(lyrics.ParseLRC(synced)); len(parsed) > 0 {
+			return parsed
+		}
+	}
+	if plain := strings.TrimSpace(entry.PlainText); plain != "" {
+		rawLines := strings.Split(strings.ReplaceAll(plain, "\r\n", "\n"), "\n")
+		out := make([]lyrics.Line, 0, len(rawLines))
+		for _, raw := range rawLines {
+			if t := strings.TrimSpace(raw); t != "" {
+				out = append(out, lyrics.Line{Text: t})
+			}
+		}
+		return out
+	}
+	return nil
 }
 
 // bindingFailure 把「取不到」的原因写成人话，同时区分「源不可用」与「没有歌词」。

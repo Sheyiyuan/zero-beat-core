@@ -105,80 +105,34 @@ func TestImportKeymapValidates(t *testing.T) {
 	}
 }
 
-func TestCredentialLWWByUpdatedAt(t *testing.T) {
+func TestImportIgnoresLegacyAccountCiphertext(t *testing.T) {
 	dir := t.TempDir()
 	repo := filepath.Join(dir, "repo")
 	st := openTestStore(t)
-	client := NewClient(Options{Store: st, Dir: dir})
-	meta, key, err := NewMeta(testPassphrase(), time.Unix(1761980000, 0))
+	_, key, err := NewMeta(testPassphrase(), time.Unix(1761980000, 0))
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = meta
 	if err := st.SaveAccountAt("bilibili", []byte(`{"SESSDATA":"local"}`), 100); err != nil {
 		t.Fatal(err)
 	}
-	writeAccount := func(updated int64, token string) {
-		cred := Credential{Source: "bilibili", UpdatedAt: updated, Session: map[string]string{"SESSDATA": token}}
-		sealed, err := EncryptCredential(key.Key, "bilibili", key.KeyVersion, cred)
-		if err != nil {
-			t.Fatal(err)
-		}
-		writeRepoFile(t, repo, AccountPath("bilibili"), sealed)
+	cred := Credential{Source: "bilibili", UpdatedAt: 200, Session: map[string]string{"SESSDATA": "remote"}}
+	sealed, err := EncryptCredential(key.Key, "bilibili", key.KeyVersion, cred)
+	if err != nil {
+		t.Fatal(err)
 	}
+	writeRepoFile(t, repo, AccountPath("bilibili"), sealed)
+	writeRepoFile(t, repo, AnnotationPath("bilibili:BV1:1"), []byte(`{"song_id":"bilibili:BV1:1","lyric_offset_ms":250}`))
 
-	// 时间戳相同但内容不同：保留本地并提示。
-	writeAccount(100, "remote")
-	applied, warnings, err := client.importAccountsFromTree(key, key.KeyVersion)
+	res, err := ImportSnapshot(ImportInput{Store: st, Dir: repo, Now: time.Unix(1761980000, 0)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(applied) != 0 || len(warnings) == 0 {
-		t.Fatalf("同时间戳不同内容应保留本地并提示: applied=%v warnings=%v", applied, warnings)
+	if res.Annotations != 1 {
+		t.Fatalf("应正常导入单曲注释，实际 %+v", res)
 	}
-	payload, _, _ := st.LoadAccountAt("bilibili")
-	if string(payload) != `{"SESSDATA":"local"}` {
-		t.Fatalf("本地登录态不应被覆盖: %s", payload)
-	}
-
-	// 远端更新：导入。
-	writeAccount(200, "remote")
-	applied, _, err = client.importAccountsFromTree(key, key.KeyVersion)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(applied) != 1 || applied[0] != "bilibili" {
-		t.Fatalf("远端较新应导入: %v", applied)
-	}
-	payload, updated, _ := st.LoadAccountAt("bilibili")
-	if string(payload) != `{"SESSDATA":"remote"}` || updated != 200 {
-		t.Fatalf("导入后应为远端内容且保留时间戳: %s %d", payload, updated)
-	}
-}
-
-func TestCredentialOldKeyVersionSkipped(t *testing.T) {
-	dir := t.TempDir()
-	repo := filepath.Join(dir, "repo")
-	st := openTestStore(t)
-	client := NewClient(Options{Store: st, Dir: dir})
-	_, key, err := NewMeta(testPassphrase(), time.Now())
-	if err != nil {
-		t.Fatal(err)
-	}
-	cred := Credential{Source: "netease", UpdatedAt: 5, Session: map[string]string{"MUSIC_U": "x"}}
-	sealed, err := EncryptCredential(key.Key, "netease", 1, cred)
-	if err != nil {
-		t.Fatal(err)
-	}
-	writeRepoFile(t, repo, AccountPath("netease"), sealed)
-	// 当前密钥已是版本 2：v1 密文应跳过，而不是报密钥错误。
-	keyV2 := *key
-	keyV2.KeyVersion = 2
-	applied, warnings, err := client.importAccountsFromTree(&keyV2, 2)
-	if err != nil {
-		t.Fatalf("旧版本密文不应导致失败: %v", err)
-	}
-	if len(applied) != 0 || len(warnings) == 0 {
-		t.Fatalf("旧版本密文应跳过并提示: applied=%v warnings=%v", applied, warnings)
+	payload, updated, err := st.LoadAccountAt("bilibili")
+	if err != nil || string(payload) != `{"SESSDATA":"local"}` || updated != 100 {
+		t.Fatalf("v1 导入不应触碰本地登录态: %s %d err=%v", payload, updated, err)
 	}
 }

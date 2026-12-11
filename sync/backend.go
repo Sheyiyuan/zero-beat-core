@@ -338,14 +338,13 @@ func (c *Client) validateTree(ctx context.Context, g *Git, rev string, key *KeyS
 	if len(tree) == 0 {
 		return nil
 	}
-	meta, err := DecodeMeta(tree[MetaFile])
-	if err != nil {
+	if _, err := DecodeMeta(tree[MetaFile]); err != nil {
 		return err
 	}
 	for p, data := range tree {
 		switch {
 		case p == MetaFile:
-			continue // 元数据已在检查账户文件前校验。
+			continue // 元数据已在前面校验。
 		case strings.HasPrefix(p, PlaylistsDir+"/"):
 			_, err = DecodePlaylistFile(data)
 		case strings.HasPrefix(p, AnnotationsDir+"/"):
@@ -354,20 +353,9 @@ func (c *Client) validateTree(ctx context.Context, g *Git, rev string, key *KeyS
 		case p == KeymapFile:
 			err = validateKeymapBytes(data)
 		case accountSourceFromPath(p) != "":
-			if meta.KeyVersion == 0 {
-				return fmt.Errorf("%w: 未启用加密的仓库包含登录态文件", ErrCorruptRepo)
-			}
-			var envelope Envelope
-			err = decodeJSONStrict(data, &envelope)
-			if err == nil && envelope.V != EnvelopeVersion {
-				err = fmt.Errorf("%w: 密文格式版本 %d", ErrSchema, envelope.V)
-			}
-			if err == nil && key != nil {
-				_, err = DecryptCredential(key.Key, accountSourceFromPath(p), key.KeyVersion, data)
-				if errors.Is(err, ErrKeyMismatch) {
-					err = nil
-				}
-			}
+			// v1 已弃用登录凭证同步：静默忽略并保留旧仓库里的加密凭证文件，
+			// 不读取、不解密、不因旧密文格式或密钥状态阻塞正常同步。
+			continue
 		}
 		if err != nil {
 			return fmt.Errorf("%w: %s: %w", ErrCorruptRepo, p, err)

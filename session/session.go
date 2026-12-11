@@ -343,6 +343,22 @@ func (s *Session) DataDir() string {
 	return s.dir
 }
 
+// Service 返回会话内部共享的业务服务，供同进程宿主（如 Core Daemon）复用。
+func (s *Session) Service() *app.Service {
+	if s == nil {
+		return nil
+	}
+	return s.svc
+}
+
+// Store 返回会话内部共享的本地存储，供同进程宿主（如 Core Daemon）复用。
+func (s *Session) Store() *store.Store {
+	if s == nil {
+		return nil
+	}
+	return s.store
+}
+
 // SetEngine 替换音频输出。后续加载走新引擎，已分配的代次不会被改写。
 func (s *Session) SetEngine(e Engine) {
 	if s == nil {

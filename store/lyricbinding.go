@@ -153,7 +153,10 @@ func (s *Store) SaveLyricBinding(songID string, b LyricBinding) error {
 	if b.Local() {
 		key = lyricBindLocalKey
 	}
-	return s.SetSetting(key+songID, string(raw))
+	if err := s.SetSetting(key+songID, string(raw)); err != nil {
+		return err
+	}
+	return s.DeleteLyricCache(songID)
 }
 
 // ClearLyricBinding 解除一首歌的全部绑定（portable 与 local 都清）。
@@ -166,7 +169,7 @@ func (s *Store) ClearLyricBinding(songID string) error {
 		lyricBindKey+songID, lyricBindLocalKey+songID); err != nil {
 		return fmt.Errorf("store: 解除歌词绑定: %w", err)
 	}
-	return nil
+	return s.DeleteLyricCache(songID)
 }
 
 // LyricOffset 读取某一层来源自己的 offset。

@@ -233,12 +233,8 @@ func (c *Client) Resolve(ctx context.Context, txid string, choices map[string]Ch
 	}
 
 	result := Result{}
-	// 重新合并会再次产生 accounts/*.age 冲突；它们仍按 updated_at 自动 LWW。
-	keyVersion := 0
-	if key != nil {
-		keyVersion = key.KeyVersion
-	}
-	remaining, err := c.resolveAccountConflicts(ctx, g, conflicts, key != nil, key, keyVersion, &result)
+	// 重新合并若产生旧仓库 accounts/*.age 冲突，静默保留（不解密、不删除）。
+	remaining, err := c.resolveAccountConflicts(ctx, g, conflicts, &result)
 	if err != nil {
 		_ = g.AbortMerge(ctx)
 		return Result{}, err
@@ -323,14 +319,8 @@ func (c *Client) Resolve(ctx context.Context, txid string, choices map[string]Ch
 	result.Deleted = imp.Deleted
 	result.KeymapUpdated = imp.KeymapUpdate
 	result.Warnings = append(result.Warnings, imp.Warnings...)
-
-	if key != nil {
-		applied, warnings, err := c.importAccountsFromTree(key, key.KeyVersion)
-		if err != nil {
-			return result, err
-		}
-		result.AccountsApplied = applied
-		result.Warnings = append(result.Warnings, warnings...)
+	if cfg.SyncAccounts || c.hasLegacyCredentials() {
+		result.Warnings = appendUnique(result.Warnings, AccountsSyncDeprecatedWarning)
 	}
 
 	tx.Phase = "imported"

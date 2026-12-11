@@ -54,9 +54,6 @@ func newTestDevice(t *testing.T, name string) *testDevice {
 		KeymapPath: filepath.Join(dir, "keymap.toml"),
 	}
 	client := NewClient(opts)
-	if err := client.SetSyncAccounts(true); err != nil {
-		t.Fatal(err)
-	}
 	return &testDevice{name: name, dir: dir, store: st, client: client}
 }
 
@@ -113,9 +110,11 @@ func TestSyncTwoDevices(t *testing.T) {
 	if len(playlists) != 1 || playlists[0].Title != "通勤" {
 		t.Fatalf("B 应导入 A 的歌单，实际 %+v", playlists)
 	}
-	payload, _, err := b.store.LoadAccountAt("bilibili")
-	if err != nil || string(payload) != `{"SESSDATA":"aaa"}` {
-		t.Fatalf("B 应恢复登录态，实际 %s err=%v", payload, err)
+	if _, _, err := b.store.LoadAccountAt("bilibili"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("v1 不应同步登录态，实际 err=%v", err)
+	}
+	if !hasWarning(out.Synced.Warnings, AccountsSyncDeprecatedWarning) || !hasWarning(joined.Synced.Warnings, AccountsSyncDeprecatedWarning) {
+		t.Fatalf("传入口令时应提示登录凭证同步已弃用: a=%v b=%v", out.Synced.Warnings, joined.Synced.Warnings)
 	}
 
 	// A 增加曲目后推送，B 拉取。
@@ -188,27 +187,9 @@ func TestSyncTwoDevices(t *testing.T) {
 		t.Fatalf("A 应保持 A 改名，实际 %q", p.Title)
 	}
 
-	// 换口令：A 轮换后，B 的旧密钥应被识别为不可用，重新输入新口令后恢复。
-	if _, err := a.client.SetPassphrase(ctx, "a brand new passphrase"); err != nil {
-		t.Fatalf("A 换口令失败: %v", err)
-	}
-	res, err := b.client.Sync(ctx)
-	if err != nil {
-		t.Fatalf("B 用旧密钥同步不应整体失败: %v", err)
-	}
-	if !errors.Is(res.KeyIssue, ErrKeyMismatch) {
-		t.Fatalf("B 应报告密钥不匹配，实际 %v", res.KeyIssue)
-	}
-	rejoined, err := b.client.Init(ctx, remote, "main", true, "a brand new passphrase")
-	if err != nil {
-		t.Fatalf("B 用新口令加入失败: %v", err)
-	}
-	if !rejoined.Joined {
-		t.Fatal("应识别为加入已有仓库")
-	}
-	status := b.client.Status()
-	if status.KeyVersion != 2 || status.KeyIssue != "" {
-		t.Fatalf("B 应缓存新版本密钥，实际 %+v", status)
+	// v1 弃用登录凭证同步：SetPassphrase 明确返回弃用错误。
+	if _, err := a.client.SetPassphrase(ctx, "a brand new passphrase"); !errors.Is(err, ErrAccountsSyncDeprecated) {
+		t.Fatalf("SetPassphrase 应返回 ErrAccountsSyncDeprecated，实际 %v", err)
 	}
 }
 
@@ -344,7 +325,7 @@ func TestJoinKeepsLocalPlaylists(t *testing.T) {
 	}
 }
 
-func TestAccountConflictUsesUpdatedAt(t *testing.T) {
+func TestAccountChangesIgnoredInV1(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("没有 git")
 	}
@@ -352,18 +333,16 @@ func TestAccountConflictUsesUpdatedAt(t *testing.T) {
 	remote := setupBareRemote(t)
 	a := newTestDevice(t, "A")
 	b := newTestDevice(t, "B")
-	pass := "account conflict passphrase"
 	if err := a.store.SaveAccountAt("bilibili", []byte(`{"SESSDATA":"base"}`), 100); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.client.Init(ctx, remote, "main", true, pass); err != nil {
+	if _, err := a.client.Init(ctx, remote, "main", true, ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b.client.Init(ctx, remote, "main", true, pass); err != nil {
+	if _, err := b.client.Init(ctx, remote, "main", true, ""); err != nil {
 		t.Fatal(err)
 	}
-	// 远端先写 200，本地随后写 300：导出时两边都改过同一个密文文件，
-	// 应在合并阶段按 updated_at 自动选 300，不进入冲突页。
+	// 两端各自更新本地登录态，不应互相覆盖也不应进入冲突。
 	if err := a.store.SaveAccountAt("bilibili", []byte(`{"SESSDATA":"from-a"}`), 200); err != nil {
 		t.Fatal(err)
 	}
@@ -375,21 +354,21 @@ func TestAccountConflictUsesUpdatedAt(t *testing.T) {
 	}
 	res, err := b.client.Sync(ctx)
 	if err != nil {
-		t.Fatalf("登录态冲突不应中断同步: %v", err)
+		t.Fatalf("本地登录态更新不应中断同步: %v", err)
 	}
-	if errors.Is(res.KeyIssue, ErrConflict) {
-		t.Fatal("登录态冲突不应进入冲突页")
+	if res.KeyIssue != nil || res.Accounts != 0 || len(res.AccountsApplied) != 0 {
+		t.Fatalf("v1 不应处理登录态: %+v", res)
 	}
 	payload, updated, err := b.store.LoadAccountAt("bilibili")
 	if err != nil || string(payload) != `{"SESSDATA":"from-b"}` || updated != 300 {
-		t.Fatalf("本地较新应保留本地: %s %d err=%v", payload, updated, err)
+		t.Fatalf("B 本地登录态应保持不变: %s %d err=%v", payload, updated, err)
 	}
 	if _, err := a.client.Sync(ctx); err != nil {
 		t.Fatal(err)
 	}
 	payload, updated, _ = a.store.LoadAccountAt("bilibili")
-	if string(payload) != `{"SESSDATA":"from-b"}` || updated != 300 {
-		t.Fatalf("A 应拉到 B 的较新登录态: %s %d", payload, updated)
+	if string(payload) != `{"SESSDATA":"from-a"}` || updated != 200 {
+		t.Fatalf("A 本地登录态应保持不变: %s %d", payload, updated)
 	}
 }
 
@@ -445,7 +424,7 @@ func TestKeymapConflictResolveRemote(t *testing.T) {
 	}
 }
 
-func TestResolveReplaysAccountConflict(t *testing.T) {
+func TestResolvePreservesLegacyAccountConflict(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("没有 git")
 	}
@@ -453,36 +432,34 @@ func TestResolveReplaysAccountConflict(t *testing.T) {
 	remote := setupBareRemote(t)
 	a := newTestDevice(t, "A")
 	b := newTestDevice(t, "B")
-	pass := "mixed conflict passphrase"
 	local, err := a.store.CreatePlaylist("共享")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := a.store.SaveAccountAt("bilibili", []byte(`{"SESSDATA":"base"}`), 100); err != nil {
+	if _, err := a.client.Init(ctx, remote, "main", true, ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.client.Init(ctx, remote, "main", true, pass); err != nil {
+	if _, err := b.client.Init(ctx, remote, "main", true, ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b.client.Init(ctx, remote, "main", true, pass); err != nil {
-		t.Fatal(err)
-	}
-	// A 同时改歌单与登录态（200），B 同时改歌单与登录态（300）。
+	// 模拟旧 v0 仓库在两端遗留了冲突的 accounts/bilibili.age 以及歌单冲突。
+	remoteCipher := []byte(`{"v":1,"source":"bilibili","key_version":1,"nonce":"r","ciphertext":"remote-v0"}`)
+	localCipher := []byte(`{"v":1,"source":"bilibili","key_version":1,"nonce":"l","ciphertext":"local-v0"}`)
 	if err := a.store.RenamePlaylist(local.ID, "A 版"); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.store.SaveAccountAt("bilibili", []byte(`{"SESSDATA":"from-a"}`), 200); err != nil {
-		t.Fatal(err)
-	}
+	writeRepoFile(t, a.client.repoPath(), AccountPath("bilibili"), remoteCipher)
+	gitRun(t, a.client.repoPath(), "add", AccountPath("bilibili"))
+	gitRun(t, a.client.repoPath(), "commit", "-m", "v0 remote account")
 	if _, err := a.client.Sync(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if err := b.store.RenamePlaylist(local.ID, "B 版"); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.store.SaveAccountAt("bilibili", []byte(`{"SESSDATA":"from-b"}`), 300); err != nil {
-		t.Fatal(err)
-	}
+	writeRepoFile(t, b.client.repoPath(), AccountPath("bilibili"), localCipher)
+	gitRun(t, b.client.repoPath(), "add", AccountPath("bilibili"))
+	gitRun(t, b.client.repoPath(), "commit", "-m", "v0 local account")
 	if _, err := b.client.Sync(ctx); !errors.Is(err, ErrConflict) {
 		t.Fatalf("歌单冲突应进入冲突页，实际 %v", err)
 	}
@@ -491,17 +468,21 @@ func TestResolveReplaysAccountConflict(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(index.Entities) != 1 || index.Entities[0].Kind != KindPlaylist {
-		t.Fatalf("凭据冲突应被自动处理，只剩歌单冲突: %+v", index.Entities)
+		t.Fatalf("旧凭证冲突应自动保留，只剩歌单冲突: %+v", index.Entities)
 	}
-	if _, err := b.client.Resolve(ctx, index.TxID, map[string]Choice{index.Entities[0].Entity: KeepRemote}); err != nil {
+	res, err := b.client.Resolve(ctx, index.TxID, map[string]Choice{index.Entities[0].Entity: KeepRemote})
+	if err != nil {
 		t.Fatalf("解决冲突失败: %v", err)
+	}
+	if !hasWarning(res.Warnings, AccountsSyncDeprecatedWarning) {
+		t.Fatalf("解决含旧凭证冲突时应提示已弃用: %+v", res.Warnings)
 	}
 	if p, _ := b.store.Playlist(local.ID); p.Title != "A 版" {
 		t.Fatalf("应保留远端歌单标题，实际 %q", p.Title)
 	}
-	payload, updated, _ := b.store.LoadAccountAt("bilibili")
-	if string(payload) != `{"SESSDATA":"from-b"}` || updated != 300 {
-		t.Fatalf("重放合并时应保留较新的本地登录态: %s %d", payload, updated)
+	gotCipher, err := os.ReadFile(filepath.Join(b.client.repoPath(), filepath.FromSlash(AccountPath("bilibili"))))
+	if err != nil || string(gotCipher) != string(remoteCipher) {
+		t.Fatalf("旧凭证冲突应优先保留远端密文: got=%q err=%v", gotCipher, err)
 	}
 }
 

@@ -1,7 +1,6 @@
 package sync
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -90,7 +89,6 @@ type Result struct {
 func (c *Client) Status() Status {
 	cfg, _ := LoadConfig(c.opts.ConfigPath)
 	st, _ := LoadState(c.statePath())
-	key, _ := LoadKeyState(c.opts.KeyPath)
 	token, _ := LoadToken(c.opts.TokenPath)
 	requested := c.opts.Backend
 	if requested == "" {
@@ -110,17 +108,16 @@ func (c *Client) Status() Status {
 		Branch:           cfg.Branch,
 		Auth:             AuthLabel(cfg.Remote, token != ""),
 		Auto:             cfg.Auto,
-		SyncAccounts:     cfg.SyncAccounts,
-		KeyCached:        key != nil,
+		SyncAccounts:     false,
+		KeyCached:        false,
 		LastResult:       st.LastResult,
 		LastError:        st.LastError,
-		KeyIssue:         st.KeyIssue,
+		KeyIssue:         "",
 		ConflictTx:       st.ConflictTx,
-		Warnings:         append([]string(nil), st.CredentialWarnings...),
+		Warnings:         withoutAccountWarnings(st.CredentialWarnings, st.KeyIssue),
 	}
-	if !cfg.SyncAccounts {
-		status.Warnings = withoutAccountWarnings(status.Warnings, status.KeyIssue)
-		status.KeyIssue = ""
+	if cfg.SyncAccounts || c.hasLegacyCredentials() {
+		status.Warnings = appendUnique(status.Warnings, AccountsSyncDeprecatedWarning)
 	}
 	capabilityBackend := requested
 	if capabilityBackend == BackendAuto {
@@ -139,10 +136,6 @@ func (c *Client) Status() Status {
 		}
 	} else if capabilityBackend == "" && RemoteMode(cfg.Remote) == ModeHTTPS && token == "" {
 		status.Auth = "HTTPS（CLI 系统凭据 / go-git 匿名）"
-	}
-	if key != nil {
-		status.KeyVersion = key.KeyVersion
-		status.KeyMatchesRepo = key.RemoteHash == "" || key.RemoteHash == RemoteHash(cfg.Remote)
 	}
 	if st.LastSyncAt > 0 {
 		status.LastSyncAt = time.Unix(st.LastSyncAt, 0)
@@ -263,8 +256,11 @@ func (c *Client) SetAuto(auto bool) error {
 	return SaveConfig(c.opts.ConfigPath, cfg)
 }
 
-// SetSyncAccounts 显式启用或关闭本机登录态同步，不触碰远端密文或本地登录态。
+// SetSyncAccounts 在 v1 中已弃用：启用返回 ErrAccountsSyncDeprecated，关闭则清理旧配置中的开关。
 func (c *Client) SetSyncAccounts(enabled bool) error {
+	if enabled {
+		return ErrAccountsSyncDeprecated
+	}
 	if err := c.acquire(context.Background()); err != nil {
 		return err
 	}
@@ -273,16 +269,13 @@ func (c *Client) SetSyncAccounts(enabled bool) error {
 	if err != nil {
 		return err
 	}
-	cfg.SyncAccounts = enabled
+	cfg.SyncAccounts = false
 	return SaveConfig(c.opts.ConfigPath, cfg)
 }
 
-// loadSyncKey 确保关闭时连损坏/过期的密钥文件也不影响普通同步。
+// loadSyncKey 在 v1 始终返回 nil：v1 已弃用登录凭证同步，不读取本地密钥文件。
 func (c *Client) loadSyncKey(cfg Config) (*KeyState, error) {
-	if !cfg.SyncAccounts {
-		return nil, nil
-	}
-	return LoadKeyState(c.opts.KeyPath)
+	return nil, nil
 }
 
 var branchRe = regexp.MustCompile(`^[A-Za-z0-9._/-]+$`)
@@ -387,44 +380,13 @@ func (c *Client) Init(ctx context.Context, remote, branch string, auto bool, pas
 		}
 	}
 
+	warnDeprecated := strings.TrimSpace(passphrase) != ""
 	if hasMeta {
-		meta, err := DecodeMeta(metaData)
-		if err != nil {
+		if _, err := DecodeMeta(metaData); err != nil {
 			return InitOutcome{}, err
 		}
-		if !cfg.SyncAccounts {
-			result, err := c.syncWithLock(ctx, cfg, nil, g, syncRunOptions{})
-			return InitOutcome{Joined: true, Synced: result}, err
-		}
-		if meta.KeyVersion == 0 {
-			// 先建立共同祖先，再用换密钥事务发布第一把密钥。
-			if _, _, err := NewMeta(passphrase, c.now()); err != nil {
-				return InitOutcome{}, err
-			}
-			dataCfg := cfg
-			dataCfg.SyncAccounts = false
-			initial, err := c.syncWithLock(ctx, dataCfg, nil, g, syncRunOptions{})
-			if err != nil {
-				return InitOutcome{}, err
-			}
-			result, err := c.setPassphrase(ctx, cfg, passphrase, true)
-			result.KeymapUpdated = result.KeymapUpdated || initial.KeymapUpdated
-			result.Warnings = append(initial.Warnings, result.Warnings...)
-			return InitOutcome{Joined: true, Synced: result}, err
-		}
-		key, err := meta.Unlock(passphrase)
-		if err != nil {
-			return InitOutcome{}, err
-		}
-		key.RemoteHash = RemoteHash(cfg.Remote)
-		if err := key.Save(c.opts.KeyPath); err != nil {
-			return InitOutcome{}, err
-		}
-		result, err := c.syncWithLock(ctx, cfg, key, g, syncRunOptions{})
-		if err != nil {
-			return InitOutcome{Joined: true}, err
-		}
-		return InitOutcome{Joined: true, Synced: result}, nil
+		result, err := c.syncWithLock(ctx, cfg, nil, g, syncRunOptions{warnAccountsDeprecated: warnDeprecated})
+		return InitOutcome{Joined: true, Synced: result}, err
 	}
 
 	if !empty {
@@ -437,63 +399,23 @@ func (c *Client) Init(ctx context.Context, remote, branch string, auto bool, pas
 		}
 	}
 
-	if !cfg.SyncAccounts {
-		// 远端被清空/更换时，本地克隆可能仍有密文；保留对应元数据，
-		// 不能把已有加密仓库改写成 key_version=0。
-		meta, err := LoadMetaFile(c.repoPath())
-		if os.IsNotExist(err) {
-			meta = Meta{V: MetaVersion, CreatedAt: c.now().Unix()}
-		} else if err != nil {
-			return InitOutcome{}, err
-		}
+	// 远端被清空/更换时，本地克隆可能仍有旧仓库的密文与 meta.json；
+	// 仅在缺失时写入无密钥 v3 元数据，已有 meta.json 原样保留。
+	metaPath := filepath.Join(c.repoPath(), MetaFile)
+	if _, err := LoadMetaFile(c.repoPath()); os.IsNotExist(err) {
+		meta := Meta{V: MetaVersion, CreatedAt: c.now().Unix()}
 		data, err := meta.Encode()
 		if err != nil {
 			return InitOutcome{}, err
 		}
-		if err := writeFileAtomic(filepath.Join(c.repoPath(), MetaFile), data, 0o600); err != nil {
+		if err := writeFileAtomic(metaPath, data, 0o600); err != nil {
 			return InitOutcome{}, err
 		}
-		result, err := c.syncWithLock(ctx, cfg, nil, g, syncRunOptions{skipRecover: true})
-		return InitOutcome{Synced: result}, err
-	}
-
-	// 空仓库：如果本机已有同一远端的密钥，复用它，避免无谓地让其他设备失效。
-	key, _ := LoadKeyState(c.opts.KeyPath)
-	reused := false
-	meta := Meta{}
-	if key != nil && key.RemoteHash == RemoteHash(cfg.Remote) {
-		reused = true
-		meta = Meta{
-			V:          MetaVersion,
-			KeyVersion: key.KeyVersion,
-			KDF:        key.KDF,
-			Salt:       encodeBase64(key.Salt),
-			Keycheck:   encodeBase64(Keycheck(key.Key)),
-			CreatedAt:  c.now().Unix(),
-		}
-	} else {
-		var err error
-		meta, key, err = NewMeta(passphrase, c.now())
-		if err != nil {
-			return InitOutcome{}, err
-		}
-		key.RemoteHash = RemoteHash(cfg.Remote)
-		if err := key.Save(c.opts.KeyPath); err != nil {
-			return InitOutcome{}, err
-		}
-	}
-	data, err := meta.Encode()
-	if err != nil {
+	} else if err != nil {
 		return InitOutcome{}, err
 	}
-	if err := writeFileAtomic(filepath.Join(c.repoPath(), MetaFile), data, 0o600); err != nil {
-		return InitOutcome{}, err
-	}
-	result, err := c.syncWithLock(ctx, cfg, key, g, syncRunOptions{})
-	if err != nil {
-		return InitOutcome{}, err
-	}
-	return InitOutcome{Synced: result, ReusedKey: reused}, nil
+	result, err := c.syncWithLock(ctx, cfg, nil, g, syncRunOptions{skipRecover: true, warnAccountsDeprecated: warnDeprecated})
+	return InitOutcome{Synced: result}, err
 }
 
 // acquire 串行化同一进程内的同步操作。
@@ -600,12 +522,10 @@ func (c *Client) prepareGit(ctx context.Context, cfg Config, token string) (*Git
 // syncRunOptions 控制一轮同步的内部行为。
 type syncRunOptions struct {
 	maxAttempts int
-	// skipRecover 用于换口令：工作区里有刚写入的新 meta.json，不能被 Recover 清掉。
+	// skipRecover 用于空远端初始化：工作区里有刚写入的 meta.json，不能被 Recover 清掉。
 	skipRecover bool
-	// publishMeta 表示本轮会提交工作区里的 meta.json；密钥按它校验。
-	publishMeta bool
-	// firstKey 不允许首次启用时覆盖其他设备并发设置的口令。
-	firstKey bool
+	// warnAccountsDeprecated 在调用方仍传入登录态口令等旧参数时输出弃用提示。
+	warnAccountsDeprecated bool
 }
 
 // syncWithLock 由持锁入口调用，并记录同步结果与错误状态。
@@ -755,17 +675,10 @@ func (c *Client) round(ctx context.Context, g *Git, cfg Config, state *State, ke
 		}
 	}
 
-	if opts.firstKey && hasMeta && remoteMeta.KeyVersion > 0 && (key == nil || remoteMeta.Keycheck != encodeBase64(Keycheck(key.Key))) {
-		return fmt.Errorf("%w: 其他设备已设置口令，请重新加入", ErrKeyMismatch)
-	}
-	keyAvailable, keyVersion, keyIssue := c.checkKey(cfg, remoteMeta, hasMeta, key, hasRemote, opts.publishMeta)
-	result.KeyIssue = keyIssue
-	if keyIssue != nil {
-		result.Warnings = append(result.Warnings, keyIssue.Error())
-	}
-	if !hasRemote && !keyAvailable && !opts.publishMeta {
-		_, metaErr := LoadMetaFile(c.repoPath())
-		if cfg.SyncAccounts || metaErr != nil {
+	// v1 弃用登录凭证同步，不再使用本地密钥。
+	result.KeyIssue = nil
+	if !hasRemote {
+		if _, metaErr := LoadMetaFile(c.repoPath()); metaErr != nil {
 			return fmt.Errorf("%w: 远端为空，请先完成初始化", ErrNotConfigured)
 		}
 	}
@@ -794,38 +707,8 @@ func (c *Client) round(ctx context.Context, g *Git, cfg Config, state *State, ke
 			return err
 		}
 		result.Warnings = append(result.Warnings, imp.Warnings...)
-		if keyAvailable {
-			applied, warns, err := c.importAccountsFromTree(key, keyVersion)
-			if err != nil {
-				return err
-			}
-			result.AccountsApplied = append(result.AccountsApplied, applied...)
-			result.Warnings = append(result.Warnings, warns...)
-		}
 		if err := c.clearTransaction(); err != nil {
 			return err
-		}
-	}
-
-	// 凭据 LWW：远端较新则先回填本地库，导出时就会带上它。
-	// 换口令时不读远端旧密文：它们本来就用旧密钥加密，等本地重新加密覆盖。
-	if keyAvailable && hasRemote && hasMeta && !opts.publishMeta {
-		applied, warnings, err := c.lwwRemoteAccounts(ctx, g, key, keyVersion)
-		if errors.Is(err, ErrKeyMismatch) {
-			keyAvailable = false
-			result.KeyIssue = err
-			result.Warnings = append(result.Warnings, "远端登录态无法解密，已跳过凭据同步")
-		} else if err != nil {
-			return err
-		} else {
-			result.AccountsApplied = append(result.AccountsApplied, applied...)
-			result.Warnings = append(result.Warnings, warnings...)
-			// 远端较新的密文直接取到工作区：导出时复用同一份文件，避免无意义 diff。
-			for _, source := range applied {
-				if err := g.CheckoutFrom(ctx, "FETCH_HEAD", AccountPath(source)); err != nil {
-					result.Warnings = append(result.Warnings, "更新本地登录态文件失败："+source)
-				}
-			}
 		}
 	}
 
@@ -837,8 +720,6 @@ func (c *Client) round(ctx context.Context, g *Git, cfg Config, state *State, ke
 	snap, err := BuildSnapshot(SnapshotInput{
 		Store:       c.opts.Store,
 		KeymapPath:  c.opts.KeymapPath,
-		Key:         keyBytes(keyAvailable, key),
-		KeyVersion:  keyVersion,
 		Device:      state.Device,
 		ExistingDir: c.repoPath(),
 		Now:         c.now(),
@@ -847,19 +728,9 @@ func (c *Client) round(ctx context.Context, g *Git, cfg Config, state *State, ke
 		return err
 	}
 	result.Warnings = append(result.Warnings, snap.Warnings...)
-	result.Accounts = snap.Accounts
+	result.Accounts = 0
 	if err := WriteSnapshot(c.repoPath(), snap); err != nil {
 		return err
-	}
-	// 换口令后，无法用新密钥重写的旧密文从当前树里移除；它们仍在 git 历史里。
-	if opts.publishMeta {
-		pruneAccountFiles(c.repoPath(), snap.Files)
-	}
-	// 远端被清空但本机仍有密钥时，用同一把密钥重建 meta.json。
-	if !hasRemote && keyAvailable {
-		if err := c.ensureMetaFile(key, keyVersion); err != nil {
-			return err
-		}
 	}
 	// 防御：远端有 meta 而本地区缺失时先取回来，避免合并把远端 meta 当成「本地删除」。
 	if hasMeta && !fileExists(filepath.Join(c.repoPath(), MetaFile)) {
@@ -920,7 +791,7 @@ func (c *Client) round(ctx context.Context, g *Git, cfg Config, state *State, ke
 					return fmt.Errorf("%w: meta.json 冲突，需要人工处理新密钥", ErrKeyMismatch)
 				}
 			}
-			remaining, err := c.resolveAccountConflicts(ctx, g, conflicts, keyAvailable, key, keyVersion, result)
+			remaining, err := c.resolveAccountConflicts(ctx, g, conflicts, result)
 			if err != nil {
 				return err
 			}
@@ -1001,14 +872,8 @@ func (c *Client) round(ctx context.Context, g *Git, cfg Config, state *State, ke
 	result.Deleted = append(result.Deleted, imp.Deleted...)
 	result.KeymapUpdated = result.KeymapUpdated || imp.KeymapUpdate
 	result.Warnings = append(result.Warnings, imp.Warnings...)
-
-	if keyAvailable {
-		applied, warnings, err := c.importAccountsFromTree(key, keyVersion)
-		if err != nil {
-			return err
-		}
-		result.AccountsApplied = appendUnique(result.AccountsApplied, applied...)
-		result.Warnings = append(result.Warnings, warnings...)
+	if cfg.SyncAccounts || opts.warnAccountsDeprecated || (hasMeta && remoteMeta.KeyVersion > 0) || c.hasLegacyCredentials() {
+		result.Warnings = appendUnique(result.Warnings, AccountsSyncDeprecatedWarning)
 	}
 
 	tx.Phase = "imported"
@@ -1043,79 +908,6 @@ func (c *Client) round(ctx context.Context, g *Git, cfg Config, state *State, ke
 	return nil
 }
 
-// checkKey 判断本地密钥能否用于当前远端；不能时只跳过凭据，不影响歌单。
-func (c *Client) checkKey(cfg Config, meta Meta, hasMeta bool, key *KeyState, hasRemote bool, publishMeta bool) (bool, int, error) {
-	if !cfg.SyncAccounts {
-		return false, 0, nil
-	}
-	if hasMeta && meta.KeyVersion == 0 && !publishMeta {
-		return false, 0, ErrKeyMissing
-	}
-	if key == nil {
-		if hasMeta {
-			return false, 0, ErrKeyMissing
-		}
-		return false, 0, nil
-	}
-	if key.RemoteHash != "" && key.RemoteHash != RemoteHash(cfg.Remote) {
-		return false, key.KeyVersion, fmt.Errorf("%w: 本机密钥属于另一个仓库", ErrKeyMismatch)
-	}
-	if publishMeta {
-		// 换口令：工作区里的 meta.json 即将提交，按它而不是远端旧版本校验。
-		if local, err := LoadMetaFile(c.repoPath()); err == nil {
-			if salt, err := local.SaltBytes(); err == nil && bytes.Equal(salt, key.Salt) && local.KeyVersion == key.KeyVersion {
-				return true, key.KeyVersion, nil
-			}
-		}
-		return false, key.KeyVersion, fmt.Errorf("%w: 新 meta.json 与密钥不匹配", ErrKeyMismatch)
-	}
-	if !hasMeta {
-		// 远端为空（首次推送或分支被清空）：用本机密钥重建 meta.json 是安全的。
-		return true, key.KeyVersion, nil
-	}
-	salt, err := meta.SaltBytes()
-	if err != nil {
-		return false, key.KeyVersion, err
-	}
-	if !bytes.Equal(salt, key.Salt) {
-		return false, key.KeyVersion, ErrKeyMismatch
-	}
-	if meta.KeyVersion > key.KeyVersion {
-		return false, key.KeyVersion, fmt.Errorf("%w: 仓库已更换密钥，请重新输入口令", ErrKeyMismatch)
-	}
-	if key.KeyVersion > meta.KeyVersion {
-		return false, key.KeyVersion, fmt.Errorf("%w: 仓库密钥版本低于本机，可能被回滚", ErrKeyMismatch)
-	}
-	return true, key.KeyVersion, nil
-}
-
-func keyBytes(available bool, key *KeyState) []byte {
-	if !available || key == nil {
-		return nil
-	}
-	return key.Key
-}
-
-// pruneAccountFiles 删除当前树里没有对应明文的 accounts/*.age。
-// 只在换口令后调用，避免旧密钥密文继续以“当前版本”存在。
-func pruneAccountFiles(repoDir string, keep map[string][]byte) {
-	dir := filepath.Join(repoDir, AccountsDir)
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return
-	}
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".age") {
-			continue
-		}
-		path := AccountsDir + "/" + entry.Name()
-		if _, ok := keep[path]; ok {
-			continue
-		}
-		_ = os.Remove(filepath.Join(dir, entry.Name()))
-	}
-}
-
 // upgradeMeta 把旧元数据升到导出歌单所需的最低版本；v2/v3 保持不变。
 // 只改版本号，不重新派生密钥，所以升级对其它设备是纯格式变更。
 func (c *Client) upgradeMeta() (bool, error) {
@@ -1143,29 +935,6 @@ func (c *Client) upgradeMeta() (bool, error) {
 		return false, err
 	}
 	return true, nil
-}
-
-func (c *Client) ensureMetaFile(key *KeyState, keyVersion int) error {
-	if key == nil {
-		return ErrKeyMissing
-	}
-	path := filepath.Join(c.repoPath(), MetaFile)
-	if fileExists(path) {
-		return nil
-	}
-	meta := Meta{
-		V:          MetaVersion,
-		KeyVersion: keyVersion,
-		KDF:        key.KDF,
-		Salt:       encodeBase64(key.Salt),
-		Keycheck:   encodeBase64(Keycheck(key.Key)),
-		CreatedAt:  c.now().Unix(),
-	}
-	data, err := meta.Encode()
-	if err != nil {
-		return err
-	}
-	return writeFileAtomic(path, data, 0o600)
 }
 
 func (c *Client) commitMessage(device string) string {
@@ -1208,138 +977,7 @@ func (c *Client) ForgetKey() error {
 	return nil
 }
 
-// SetPassphrase 用新口令重新派生密钥并重加密全部登录态。
-// 旧密钥可用时先拉取一轮，把远端最新登录态并入本地，再用新密钥重写。
+// SetPassphrase 在 v1 中已弃用：不再轮换同步口令或重加密登录凭证。
 func (c *Client) SetPassphrase(ctx context.Context, newPassphrase string) (Result, error) {
-	if err := c.acquire(ctx); err != nil {
-		return Result{}, err
-	}
-	defer c.release()
-	cfg, err := LoadConfig(c.opts.ConfigPath)
-	if err != nil {
-		return Result{}, err
-	}
-	if cfg.Remote == "" {
-		return Result{}, ErrNotConfigured
-	}
-	return c.setPassphrase(ctx, cfg, newPassphrase, false)
-}
-
-func (c *Client) setPassphrase(ctx context.Context, cfg Config, newPassphrase string, firstKey bool) (Result, error) {
-	if !cfg.SyncAccounts {
-		return Result{}, fmt.Errorf("请先开启登录态同步")
-	}
-	keyCfg := cfg
-	if firstKey {
-		keyCfg.SyncAccounts = false
-	}
-	key, err := c.loadSyncKey(keyCfg)
-	if err != nil {
-		return Result{}, err
-	}
-	if key != nil && key.RemoteHash != "" && key.RemoteHash != RemoteHash(cfg.Remote) {
-		return Result{}, fmt.Errorf("%w: 本机密钥属于另一个仓库", ErrKeyMismatch)
-	}
-	token, err := LoadToken(c.opts.TokenPath)
-	if err != nil {
-		return Result{}, err
-	}
-	g, err := c.prepareGit(ctx, cfg, token)
-	if err != nil {
-		return Result{}, err
-	}
-	key, err = c.loadSyncKey(keyCfg)
-	if err != nil {
-		return Result{}, err
-	}
-
-	if err := c.recoverTransaction(ctx, g, keyCfg); err != nil {
-		return Result{}, err
-	}
-	if err := g.Recover(ctx); err != nil {
-		return Result{}, err
-	}
-	empty := false
-	if err := g.Fetch(ctx); err != nil {
-		if !errors.Is(err, errEmptyRemote) {
-			return Result{}, err
-		}
-		empty = true
-	}
-	baseVersion := 0
-	if key != nil {
-		baseVersion = key.KeyVersion
-	}
-	if !empty {
-		if data, ok, err := g.showFile(ctx, "FETCH_HEAD", MetaFile); err == nil && ok {
-			if meta, err := DecodeMeta(data); err == nil {
-				if firstKey && meta.KeyVersion != 0 {
-					return Result{}, fmt.Errorf("%w: 其他设备已设置口令，请重新加入", ErrKeyMismatch)
-				}
-				if meta.KeyVersion == 0 {
-					key = nil
-					baseVersion = 0
-				} else if meta.KeyVersion > baseVersion {
-					baseVersion = meta.KeyVersion
-				}
-			}
-		}
-	}
-	if key != nil {
-		// 先把远端最新登录态并入本地；冲突时交给用户先解决。
-		if _, err := c.syncWithLock(ctx, cfg, key, g, syncRunOptions{}); err != nil {
-			return Result{}, err
-		}
-	}
-
-	meta, newKey, err := NewMeta(newPassphrase, c.now())
-	if err != nil {
-		return Result{}, err
-	}
-	newKey.KeyVersion = baseVersion + 1
-	meta.KeyVersion = newKey.KeyVersion
-	newKey.RemoteHash = RemoteHash(cfg.Remote)
-	data, err := meta.Encode()
-	if err != nil {
-		return Result{}, err
-	}
-
-	// Persist recovery inputs before either meta or the key changes.
-	metaPath := filepath.Join(c.repoPath(), MetaFile)
-	oldMeta, oldMetaErr := os.ReadFile(metaPath)
-	if oldMetaErr != nil && !os.IsNotExist(oldMetaErr) {
-		return Result{}, oldMetaErr
-	}
-	oldKey, oldKeyErr := os.ReadFile(c.opts.KeyPath)
-	if oldKeyErr != nil && !os.IsNotExist(oldKeyErr) {
-		return Result{}, oldKeyErr
-	}
-	before, _, err := g.RevParse(ctx, "HEAD")
-	if err != nil {
-		return Result{}, err
-	}
-	newKeyData, err := newKey.encode()
-	if err != nil {
-		return Result{}, err
-	}
-	if err = c.saveRotation(rotationJournal{Before: before, RemoteHash: RemoteHash(cfg.Remote), OldKey: oldKey, OldMeta: oldMeta, NewKey: newKeyData, NewMeta: data}); err != nil {
-		return Result{}, err
-	}
-	if err = writeFileAtomic(metaPath, data, 0o600); err != nil {
-		return Result{}, err
-	}
-	if err = newKey.Save(c.opts.KeyPath); err != nil {
-		return Result{}, err
-	}
-	result, err := c.syncWithLock(ctx, cfg, newKey, g, syncRunOptions{skipRecover: true, publishMeta: true, firstKey: firstKey})
-	if err != nil {
-		if recoveryErr := c.recoverRotation(ctx, g, cfg.Remote); recoveryErr != nil {
-			return result, fmt.Errorf("%w; 换密钥恢复待重试: %v", err, recoveryErr)
-		}
-		return result, err
-	}
-	if err := removeIfExists(c.rotationPath()); err != nil {
-		return result, err
-	}
-	return result, nil
+	return Result{}, ErrAccountsSyncDeprecated
 }
