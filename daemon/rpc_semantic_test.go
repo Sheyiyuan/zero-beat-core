@@ -287,4 +287,105 @@ func TestDaemonSemanticAndLyricsRPC(t *testing.T) {
 	if err := control.CallRPC(ctx, dir, "library.tags.set", json.RawMessage(`{}`), func(json.RawMessage) error { return nil }); err == nil {
 		t.Fatalf("expected error for empty library.tags.set params")
 	}
+
+	// 11. library.lyrics.get format 裁剪（plain / synced / invalid）。
+	var plainResp rpcLyricsGetResult
+	raw = callJSONRPC(t, dir, "library.lyrics.get", map[string]any{
+		"song_id": songA.ID,
+		"format":  "plain",
+	})
+	if err := json.Unmarshal(raw, &plainResp); err != nil {
+		t.Fatalf("unmarshal lyrics.get(plain): %v", err)
+	}
+	if !plainResp.Cached || plainResp.PlainText == "" || plainResp.SyncedLRC != "" {
+		t.Fatalf("expected plain_text only for format=plain, got %+v", plainResp)
+	}
+
+	var syncedResp rpcLyricsGetResult
+	raw = callJSONRPC(t, dir, "library.lyrics.get", map[string]any{
+		"song_id": songA.ID,
+		"format":  "synced",
+	})
+	if err := json.Unmarshal(raw, &syncedResp); err != nil {
+		t.Fatalf("unmarshal lyrics.get(synced): %v", err)
+	}
+	if !syncedResp.Cached || syncedResp.SyncedLRC == "" || syncedResp.PlainText != "" {
+		t.Fatalf("expected synced_lrc only for format=synced, got %+v", syncedResp)
+	}
+	if err := control.CallRPC(ctx, dir, "library.lyrics.get", json.RawMessage(`{"format":"xml"}`), func(json.RawMessage) error { return nil }); err == nil {
+		t.Fatalf("expected invalid format error")
+	}
+
+	// 12. player.play 与 player.insert_next 返回曲目摘要、play_mode 与 effective_next。
+	raw = callJSONRPC(t, dir, "player.play", map[string]any{"song_id": songA.ID})
+	var playResp playerAccepted
+	if err := json.Unmarshal(raw, &playResp); err != nil {
+		t.Fatalf("unmarshal player.play: %v", err)
+	}
+	if !playResp.Started || playResp.Track == nil || playResp.Track.ID != songA.ID || playResp.State == "" {
+		t.Fatalf("expected player.play to include track and state, got %+v", playResp)
+	}
+
+	callJSONRPC(t, dir, "player.mode", map[string]any{"mode": "shuffle"})
+	raw = callJSONRPC(t, dir, "player.insert_next", map[string]any{"song_id": songB.ID})
+	var insResp struct {
+		Index         int             `json:"index"`
+		Changed       bool            `json:"changed"`
+		Track         *rpcControlSong `json:"track"`
+		PlayMode      string          `json:"play_mode"`
+		EffectiveNext bool            `json:"effective_next"`
+	}
+	if err := json.Unmarshal(raw, &insResp); err != nil {
+		t.Fatalf("unmarshal player.insert_next(shuffle): %v", err)
+	}
+	if insResp.Track == nil || insResp.Track.ID != songB.ID || insResp.PlayMode != "shuffle" || !insResp.EffectiveNext {
+		t.Fatalf("expected shuffle insert_next effective_next=true with track, got %+v", insResp)
+	}
+
+	callJSONRPC(t, dir, "player.mode", map[string]any{"mode": "loop_one"})
+	raw = callJSONRPC(t, dir, "player.insert_next", map[string]any{"song_id": songC.ID})
+	if err := json.Unmarshal(raw, &insResp); err != nil {
+		t.Fatalf("unmarshal player.insert_next(loop_one): %v", err)
+	}
+	if insResp.Track == nil || insResp.Track.ID != songC.ID || insResp.PlayMode != "loop_one" || insResp.EffectiveNext {
+		t.Fatalf("expected loop_one insert_next effective_next=false, got %+v", insResp)
+	}
+
+	// 13. 批量 player.insert_next（按传入正序插在 current+1, current+2）与 player.queue from_current=true。
+	callJSONRPC(t, dir, "player.mode", map[string]any{"mode": "shuffle"})
+	raw = callJSONRPC(t, dir, "player.insert_next", map[string]any{
+		"items": []map[string]any{
+			{"song_id": songC.ID},
+			{"song_id": songB.ID},
+		},
+	})
+	var batchInsResp struct {
+		Index           int               `json:"index"`
+		Changed         bool              `json:"changed"`
+		Tracks          []*rpcControlSong `json:"tracks"`
+		InsertedCount   int               `json:"inserted_count"`
+		EffectiveNext   bool              `json:"effective_next"`
+		ConsecutiveNext bool              `json:"consecutive_next"`
+	}
+	if err := json.Unmarshal(raw, &batchInsResp); err != nil {
+		t.Fatalf("unmarshal batch player.insert_next: %v", err)
+	}
+	if batchInsResp.InsertedCount != 2 || len(batchInsResp.Tracks) != 2 ||
+		batchInsResp.Tracks[0].ID != songC.ID || batchInsResp.Tracks[1].ID != songB.ID ||
+		!batchInsResp.EffectiveNext || !batchInsResp.ConsecutiveNext {
+		t.Fatalf("unexpected batch insert_next response: %+v", batchInsResp)
+	}
+
+	raw = callJSONRPC(t, dir, "player.queue", map[string]any{
+		"from_current": true,
+		"limit":        3,
+	})
+	var qResp playerQueuePage
+	if err := json.Unmarshal(raw, &qResp); err != nil {
+		t.Fatalf("unmarshal player.queue(from_current): %v", err)
+	}
+	if len(qResp.Items) < 3 || qResp.Items[0].Track.ID != songA.ID ||
+		qResp.Items[1].Track.ID != songC.ID || qResp.Items[2].Track.ID != songB.ID {
+		t.Fatalf("expected [songA, songC, songB] from_current, got %+v", qResp.Items)
+	}
 }

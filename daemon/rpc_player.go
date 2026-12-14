@@ -113,17 +113,25 @@ type rpcTrackRef struct {
 	CID        json.Number `json:"cid"`
 }
 
+type playerQueueItemParam struct {
+	SongID   string       `json:"song_id"`
+	TrackRef *rpcTrackRef `json:"track_ref"`
+}
+
 type playerSongParams struct {
-	SongID        string       `json:"song_id"`
-	TrackRef      *rpcTrackRef `json:"track_ref"`
-	QueueIndex    *int         `json:"queue_index"`
-	QueueRevision string       `json:"queue_revision"`
-	StartAtMS     int64        `json:"start_at_ms"`
+	SongID        string                 `json:"song_id"`
+	TrackRef      *rpcTrackRef           `json:"track_ref"`
+	Items         []playerQueueItemParam `json:"items"`
+	QueueIndex    *int                   `json:"queue_index"`
+	QueueRevision string                 `json:"queue_revision"`
+	StartAtMS     int64                  `json:"start_at_ms"`
 }
 
 type playerAccepted struct {
-	RequestID int  `json:"request_id,omitempty"`
-	Started   bool `json:"started"`
+	RequestID int             `json:"request_id,omitempty"`
+	Started   bool            `json:"started"`
+	State     string          `json:"state,omitempty"`
+	Track     *rpcControlSong `json:"track,omitempty"`
 }
 
 type playerTrackReader interface {
@@ -142,14 +150,15 @@ func (d *Daemon) handlePlayerRPC(req control.Invocation) {
 		req.Respond(d.playerRPCSnapshot(), nil)
 	case "player.queue":
 		var params struct {
-			Offset int `json:"offset"`
-			Limit  int `json:"limit"`
+			Offset      int  `json:"offset"`
+			Limit       int  `json:"limit"`
+			FromCurrent bool `json:"from_current"`
 		}
 		if err := control.DecodeParams(req.Params, &params); err != nil {
 			req.Respond(nil, err)
 			return
 		}
-		req.Respond(d.playerRPCQueue(params.Offset, params.Limit), nil)
+		req.Respond(d.playerRPCQueue(params.Offset, params.Limit, params.FromCurrent), nil)
 	case "settings.get":
 		req.Respond(d.playbackSettingsFields(), nil)
 	case "settings.set":
@@ -401,12 +410,15 @@ func (d *Daemon) playerRPCSnapshot() map[string]any {
 	}
 }
 
-func (d *Daemon) playerRPCQueue(offset, limit int) playerQueuePage {
+func (d *Daemon) playerRPCQueue(offset, limit int, fromCurrent bool) playerQueuePage {
 	st := d.session.Snapshot().Player
 	if limit <= 0 {
 		limit = 50
 	}
 	limit = min(limit, 200)
+	if fromCurrent && len(st.Queue) > 0 && st.Index >= 0 {
+		offset = st.Index + max(0, offset)
+	}
 	offset = max(0, min(offset, len(st.Queue)))
 	end := min(len(st.Queue), offset+limit)
 	items := make([]playerQueueItem, 0, end-offset)
@@ -681,8 +693,16 @@ func (d *Daemon) handlePlayerPlay(ctx context.Context, raw json.RawMessage) (any
 		}
 		return nil, control.Failed(err)
 	}
-	d.syncSnapshot(d.session.Snapshot())
-	res := playerAccepted{Started: acc.Started}
+	after := d.session.Snapshot()
+	d.syncSnapshot(after)
+	res := playerAccepted{
+		Started: acc.Started,
+		State:   publicPlaybackState(after.Player.PlaybackState),
+		Track:   rpcSongInfoPtr(after.Player.Current),
+	}
+	if res.Track == nil && input.Song != nil {
+		res.Track = rpcSongInfo(*input.Song)
+	}
 	if acc.Started {
 		res.RequestID = acc.RequestID
 	}
@@ -695,37 +715,128 @@ func (d *Daemon) handlePlayerQueueInsert(ctx context.Context, method string, raw
 		return nil, err
 	}
 	if params.QueueIndex != nil || params.QueueRevision != "" || params.StartAtMS != 0 {
-		return nil, control.InvalidParams("入队使用 song_id 或 track_ref")
+		return nil, control.InvalidParams("入队使用 song_id、track_ref 或 items")
 	}
-	song, rpcErr := d.lookupRPCSong(params.SongID, params.TrackRef)
-	if rpcErr != nil {
-		return nil, rpcErr
+
+	hasSingle := params.SongID != "" || params.TrackRef != nil
+	hasBatch := len(params.Items) > 0
+	if hasSingle && hasBatch {
+		return nil, control.InvalidParams("单曲参数与 items 批量参数只能二选一")
 	}
-	song = d.enrichSongDetails(ctx, song)
+	if !hasSingle && !hasBatch {
+		return nil, control.InvalidParams("请选择 song_id、track_ref 或非空 items")
+	}
+
+	rawItems := params.Items
+	if !hasBatch {
+		rawItems = []playerQueueItemParam{{SongID: params.SongID, TrackRef: params.TrackRef}}
+	}
+	songs := make([]store.Song, 0, len(rawItems))
+	seen := make(map[string]struct{}, len(rawItems))
+	for _, item := range rawItems {
+		song, rpcErr := d.lookupRPCSong(item.SongID, item.TrackRef)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		song = d.enrichSongDetails(ctx, song)
+		if _, dup := seen[song.ID]; dup {
+			continue
+		}
+		seen[song.ID] = struct{}{}
+		songs = append(songs, song)
+	}
 
 	snap := d.session.Snapshot()
-	if method == "player.insert_next" && snap.Player.Current != nil && snap.Player.Current.ID == song.ID {
-		return map[string]any{"index": queueRPCIndex(snap.Player), "changed": false}, nil
+	if !hasBatch && method == "player.insert_next" && snap.Player.Current != nil && snap.Player.Current.ID == songs[0].ID {
+		return queueInsertResponse(snap.Player, queueRPCIndex(snap.Player), false, songs, false), nil
 	}
 
 	d.mu.Lock()
 	beforeVer := d.queueVersion
 	d.mu.Unlock()
 
-	var idx int
-	var err error
+	var (
+		firstIdx = -1
+		inserted = make([]store.Song, 0, len(songs))
+	)
 	if method == "player.enqueue" {
-		idx, err = d.session.Enqueue(ctx, song)
+		for _, song := range songs {
+			idx, err := d.session.Enqueue(ctx, song)
+			if err != nil {
+				return nil, control.Failed(err)
+			}
+			if firstIdx < 0 {
+				firstIdx = idx
+			}
+			inserted = append(inserted, song)
+		}
 	} else {
-		idx, err = d.session.InsertNext(ctx, song)
+		// 过滤正在播放的曲目，按传入正序排列在 current+1, current+2, ...（内部倒序调用 InsertNext）。
+		curID := ""
+		if snap.Player.Current != nil {
+			curID = snap.Player.Current.ID
+		}
+		toInsert := make([]store.Song, 0, len(songs))
+		for _, song := range songs {
+			if curID != "" && song.ID == curID {
+				continue
+			}
+			toInsert = append(toInsert, song)
+		}
+		for i := len(toInsert) - 1; i >= 0; i-- {
+			idx, err := d.session.InsertNext(ctx, toInsert[i])
+			if err != nil {
+				return nil, control.Failed(err)
+			}
+			firstIdx = idx
+		}
+		inserted = toInsert
 	}
-	if err != nil {
-		return nil, control.Failed(err)
-	}
-	d.syncSnapshot(d.session.Snapshot())
+	after := d.session.Snapshot()
+	d.syncSnapshot(after)
 
 	d.mu.Lock()
 	changed := d.queueVersion != beforeVer
 	d.mu.Unlock()
-	return map[string]any{"index": idx, "changed": changed}, nil
+	if firstIdx < 0 {
+		firstIdx = queueRPCIndex(after.Player)
+	}
+	return queueInsertResponse(after.Player, firstIdx, changed, inserted, hasBatch), nil
+}
+
+func queueInsertResponse(st player.State, idx int, changed bool, songs []store.Song, isBatch bool) map[string]any {
+	effectiveNext := false
+	if len(st.Queue) > 0 && st.Mode != player.ModeLoopOne && len(songs) > 0 {
+		if st.Mode == player.ModeOrdered {
+			effectiveNext = st.Index+1 < len(st.Queue) && idx == st.Index+1
+		} else {
+			effectiveNext = idx == player.NextIndex(st.Index, len(st.Queue))
+		}
+	}
+	res := map[string]any{
+		"index":          idx,
+		"changed":        changed,
+		"play_mode":      eventPlayMode(st.Mode),
+		"effective_next": effectiveNext,
+	}
+	if len(songs) > 0 {
+		res["track"] = rpcSongInfo(songs[0])
+	}
+	if isBatch {
+		tracks := make([]*rpcControlSong, 0, len(songs))
+		for _, s := range songs {
+			tracks = append(tracks, rpcSongInfo(s))
+		}
+		res["tracks"] = tracks
+		res["inserted_count"] = len(songs)
+		res["consecutive_next"] = effectiveNext && st.Mode != player.ModeLoopOne
+	}
+	if st.Current != nil && st.Duration > 0 {
+		rem := st.Duration - st.Position
+		if rem < 0 {
+			rem = 0
+		}
+		res["current_remaining_ms"] = rem.Milliseconds()
+	}
+	return res
 }

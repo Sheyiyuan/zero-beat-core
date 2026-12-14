@@ -14,6 +14,7 @@ import (
 type rpcLyricsGetParams struct {
 	SongID string `json:"song_id"`
 	Fetch  *bool  `json:"fetch"`
+	Format string `json:"format,omitempty"`
 }
 
 type rpcLyricsGetResult struct {
@@ -21,9 +22,9 @@ type rpcLyricsGetResult struct {
 	Cached    bool   `json:"cached"`
 	Source    string `json:"source"`
 	Scope     string `json:"scope"`
-	PlainText string `json:"plain_text"`
-	SyncedLRC string `json:"synced_lrc"`
-	FetchedAt string `json:"fetched_at"`
+	PlainText string `json:"plain_text,omitempty"`
+	SyncedLRC string `json:"synced_lrc,omitempty"`
+	FetchedAt string `json:"fetched_at,omitempty"`
 }
 
 type rpcTagsGetParams struct {
@@ -122,6 +123,16 @@ func (d *Daemon) handleLibraryLyricsGet(ctx context.Context, req control.Invocat
 		req.Respond(nil, err)
 		return
 	}
+	format := strings.ToLower(strings.TrimSpace(p.Format))
+	if format == "" {
+		format = "both"
+	}
+	switch format {
+	case "plain", "synced", "both":
+	default:
+		req.Respond(nil, control.InvalidParams("format 必须是 plain、synced 或 both"))
+		return
+	}
 	wantFetch := true
 	if p.Fetch != nil {
 		wantFetch = *p.Fetch
@@ -150,7 +161,7 @@ func (d *Daemon) handleLibraryLyricsGet(ctx context.Context, req control.Invocat
 		return
 	}
 	if ok {
-		req.Respond(lyricsResultFromCache(entry), nil)
+		req.Respond(applyLyricsFormat(lyricsResultFromCache(entry), format), nil)
 		return
 	}
 	if !wantFetch {
@@ -188,7 +199,7 @@ func (d *Daemon) handleLibraryLyricsGet(ctx context.Context, req control.Invocat
 		return
 	}
 	if ok {
-		req.Respond(lyricsResultFromCache(entry), nil)
+		req.Respond(applyLyricsFormat(lyricsResultFromCache(entry), format), nil)
 		return
 	}
 	req.Respond(rpcLyricsGetResult{
@@ -394,6 +405,16 @@ func lyricsResultFromCache(entry store.LyricCacheEntry) rpcLyricsGetResult {
 		SyncedLRC: entry.SyncedLRC,
 		FetchedAt: formatRPCTime(entry.FetchedAt),
 	}
+}
+
+func applyLyricsFormat(res rpcLyricsGetResult, format string) rpcLyricsGetResult {
+	switch format {
+	case "plain":
+		res.SyncedLRC = ""
+	case "synced":
+		res.PlainText = ""
+	}
+	return res
 }
 
 func formatRPCTime(t time.Time) string {

@@ -14,19 +14,29 @@ const (
 	EnvDataDir = "ZERO_DATA_DIR"
 )
 
-// DataDir 返回应用数据目录（优先读取 ZERO_DATA_DIR，默认 ~/.config/zero-beat）。
-func DataDir() (string, error) {
+// DataDirPath 仅解析并返回应用数据目录路径（优先读取 ZERO_DATA_DIR，默认 ~/.config/zero-beat），
+// 不执行目录创建操作，适合只读客户端连接已运行的 Core Daemon。
+func DataDirPath() (string, error) {
 	dir := strings.TrimSpace(os.Getenv(EnvDataDir))
-	if dir == "" {
-		base, err := os.UserConfigDir()
-		if err != nil {
-			home, herr := os.UserHomeDir()
-			if herr != nil {
-				return "", fmt.Errorf("config: 无法确定配置目录: %w", err)
-			}
-			base = filepath.Join(home, ".config")
+	if dir != "" {
+		return dir, nil
+	}
+	base, err := os.UserConfigDir()
+	if err != nil {
+		home, herr := os.UserHomeDir()
+		if herr != nil {
+			return "", fmt.Errorf("config: 无法确定配置目录: %w", err)
 		}
-		dir = filepath.Join(base, appDirName)
+		base = filepath.Join(home, ".config")
+	}
+	return filepath.Join(base, appDirName), nil
+}
+
+// DataDir 返回应用数据目录（优先读取 ZERO_DATA_DIR，默认 ~/.config/zero-beat）并确保目录存在。
+func DataDir() (string, error) {
+	dir, err := DataDirPath()
+	if err != nil {
+		return "", err
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", fmt.Errorf("config: 创建数据目录: %w", err)
