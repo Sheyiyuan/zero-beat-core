@@ -388,4 +388,42 @@ func TestDaemonSemanticAndLyricsRPC(t *testing.T) {
 		qResp.Items[1].Track.ID != songC.ID || qResp.Items[2].Track.ID != songB.ID {
 		t.Fatalf("expected [songA, songC, songB] from_current, got %+v", qResp.Items)
 	}
+
+	// 14. library.songs compact=true 与 sample=true（全库随机抽样与歌单抽样）。
+	raw = callJSONRPC(t, dir, "library.songs", map[string]any{
+		"sample":  true,
+		"compact": true,
+		"limit":   2,
+	})
+	var sampleResp struct {
+		Songs   []map[string]any `json:"songs"`
+		Total   int              `json:"total"`
+		Compact bool             `json:"compact"`
+		Sampled bool             `json:"sampled"`
+	}
+	if err := json.Unmarshal(raw, &sampleResp); err != nil {
+		t.Fatalf("unmarshal library.songs(sample,compact): %v", err)
+	}
+	if !sampleResp.Compact || !sampleResp.Sampled || sampleResp.Total != 3 || len(sampleResp.Songs) != 2 {
+		t.Fatalf("unexpected sample+compact response: %+v", sampleResp)
+	}
+	if _, hasTrackRef := sampleResp.Songs[0]["track_ref"]; hasTrackRef {
+		t.Fatalf("compact mode should omit track_ref, got %+v", sampleResp.Songs[0])
+	}
+	if sampleResp.Songs[0]["id"] == "" || sampleResp.Songs[0]["title"] == "" {
+		t.Fatalf("compact mode should include id/title, got %+v", sampleResp.Songs[0])
+	}
+
+	raw = callJSONRPC(t, dir, "library.songs", map[string]any{
+		"playlist_id": pl.ID,
+		"sample":      true,
+		"compact":     true,
+		"limit":       5,
+	})
+	if err := json.Unmarshal(raw, &sampleResp); err != nil {
+		t.Fatalf("unmarshal playlist sample: %v", err)
+	}
+	if !sampleResp.Sampled || sampleResp.Total != 2 || len(sampleResp.Songs) != 2 {
+		t.Fatalf("expected 2 sampled songs from playlist %s, got %+v", pl.ID, sampleResp)
+	}
 }

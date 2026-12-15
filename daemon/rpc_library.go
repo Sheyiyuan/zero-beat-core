@@ -91,6 +91,23 @@ func libraryTrack(song store.Song) rpcLibraryTrack {
 	}
 }
 
+type rpcCompactLibraryTrack struct {
+	ID         string `json:"id"`
+	Title      string `json:"title"`
+	Artist     string `json:"artist"`
+	DurationMS int64  `json:"duration_ms"`
+}
+
+func compactLibraryTrack(song store.Song) rpcCompactLibraryTrack {
+	song = store.NormalizeSong(song)
+	return rpcCompactLibraryTrack{
+		ID:         song.ID,
+		Title:      song.Title,
+		Artist:     song.Artist,
+		DurationMS: int64(song.Duration) * 1000,
+	}
+}
+
 type rpcLibraryPlaylist struct {
 	ID           string `json:"id"`
 	Title        string `json:"title"`
@@ -133,6 +150,8 @@ type rpcLibraryParams struct {
 	Page    int                `json:"page"`
 	Offset  int                `json:"offset"`
 	Limit   int                `json:"limit"`
+	Compact bool               `json:"compact"`
+	Sample  bool               `json:"sample"`
 	Action  string             `json:"action"`
 	Target  string             `json:"target"`
 	Path    string             `json:"path"`
@@ -265,7 +284,11 @@ func (d *Daemon) handleLibraryRPC(req control.Invocation) {
 func validateLibraryRPC(method string, p rpcLibraryParams) *control.RPCError {
 	id := p.playlistID()
 	switch method {
-	case "library.songs", "library.refs", "library.rename", "library.delete", "library.refresh", "library.refs.set", "library.unlock":
+	case "library.songs":
+		if !p.Sample && strings.TrimSpace(id) == "" {
+			return control.InvalidParams("缺少 playlist_id（或传 sample=true 从全库抽样）")
+		}
+	case "library.refs", "library.rename", "library.delete", "library.refresh", "library.refs.set", "library.unlock":
 		if strings.TrimSpace(id) == "" {
 			return control.InvalidParams("缺少 playlist_id")
 		}
@@ -426,9 +449,22 @@ func queryLibrarySongs(st *store.Store, method string, p rpcLibraryParams) (any,
 	id := p.playlistID()
 	limit := p.Limit
 	if limit == 0 {
-		limit = 50
+		if p.Sample {
+			limit = 30
+		} else {
+			limit = 50
+		}
 	}
 	limit = min(limit, 200)
+	if method == "library.songs" && p.Sample {
+		songs, total, err := st.SampleSongs(id, limit)
+		if err != nil {
+			return nil, err
+		}
+		res := librarySongPage(songs, total, 0, limit, p.Compact)
+		res["sampled"] = true
+		return res, nil
+	}
 	var songs []store.Song
 	var total int
 	var err error
@@ -442,7 +478,7 @@ func queryLibrarySongs(st *store.Store, method string, p rpcLibraryParams) (any,
 			if err == nil {
 				songs, err = st.PlaylistSongsPage(playlist.ID, min(p.Offset, total), limit)
 			}
-			return librarySongPage(songs, total, min(p.Offset, total), limit), err
+			return librarySongPage(songs, total, min(p.Offset, total), limit, p.Compact), err
 		}
 		songs, err = st.PlaylistSongs(id)
 	} else {
@@ -459,10 +495,17 @@ func queryLibrarySongs(st *store.Store, method string, p rpcLibraryParams) (any,
 	}
 	total = len(songs)
 	offset := min(p.Offset, total)
-	return librarySongPage(songs[offset:min(offset+limit, total)], total, offset, limit), nil
+	return librarySongPage(songs[offset:min(offset+limit, total)], total, offset, limit, p.Compact), nil
 }
 
-func librarySongPage(songs []store.Song, total, offset, limit int) map[string]any {
+func librarySongPage(songs []store.Song, total, offset, limit int, compact bool) map[string]any {
+	if compact {
+		out := make([]rpcCompactLibraryTrack, 0, len(songs))
+		for _, song := range songs {
+			out = append(out, compactLibraryTrack(song))
+		}
+		return map[string]any{"songs": out, "total": total, "offset": offset, "limit": limit, "compact": true}
+	}
 	out := make([]rpcLibraryTrack, 0, len(songs))
 	for _, song := range songs {
 		out = append(out, libraryTrack(song))
